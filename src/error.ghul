@@ -1,0 +1,26 @@
+namespace Xml is
+    use default
+
+    /// Why a document can't be read, or a path can't be used.
+    union Error: Ghul.Error is
+        /// The document isn't well-formed XML, goes past a limit, or refers
+        /// to text that is in another file. Both positions count from 1.
+        SYNTAX(message: string, line: int, column: int)
+
+        /// The file or the stream can't be read.
+        CANNOT_READ(cause: IO.Error)
+
+        /// `select` can't use the path.
+        BAD_PATH(message: string)
+    si
+
+    _read_error(path: string?, e: Ghul.Exception) -> Error =>
+        Error.CANNOT_READ(
+            if path? /\ (isa IO.FileNotFoundException(e) \/ isa IO.DirectoryNotFoundException(e)) then
+                IO.Error.NOT_FOUND(path)
+            elif path? /\ isa Ghul.UnauthorizedAccessException(e) then
+                IO.Error.PERMISSION_DENIED(path)
+            else
+                IO.Error.OTHER(e.message)
+            fi)
+si

@@ -1,0 +1,94 @@
+use default
+use Xml
+
+shop() -> Document =>
+    parse(
+        "<shop>"
+        "<section name='health'>"
+        "<item id='1' stock='12'><name>Cream</name><price>14.50</price></item>"
+        "<item id='2' stock='18'><name>Salve</name><price>23.99</price></item>"
+        "</section>"
+        "<section name='food'>"
+        "<item id='3' stock='653'><name>Meal</name><price>4.95</price></item>"
+        "<item id='4'><name>Winglets</name><price>3.56</price><!--new--></item>"
+        "</section>"
+        "</shop>")!
+
+ids(path: string) -> string =>
+    shop().select(path)! |> map(e => e.attribute("id") ?? e.name) |> join(" ")
+
+is_bad(path: string) -> bool => isa Error.BAD_PATH(failure(shop().select(path)))
+
+@test()
+steps() is
+    assert ids("/shop") =~ "shop"
+    assert ids("shop/section/item") =~ "1 2 3 4"
+    assert ids("//item") =~ "1 2 3 4"
+    assert ids("/shop/*") =~ "section section"
+    assert ids("//price/..") =~ "1 2 3 4"
+    assert ids("//price/parent::item/.") =~ "1 2 3 4"
+    assert ids("//nothing") =~ ""
+    assert ids("//name | /shop") =~ "shop name name name name"
+    assert ids("//item/ancestor::*") =~ "shop section section"
+si
+
+@test()
+conditions() is
+    assert ids("//item[1]") =~ "1 3"
+    assert ids("(//item)[1]") =~ "1"
+    assert ids("//item[last()]") =~ "2 4"
+    assert ids("//item[@stock]") =~ "1 2 3"
+    assert ids("//item[not(@stock)]") =~ "4"
+    assert ids("//item[@stock > 15 and price < 20]") =~ "3"
+    assert ids("//section[@name = 'food']/item[position() = 2]") =~ "4"
+    assert ids("//item[name = 'Meal' or name = 'Cream']") =~ "1 3"
+    assert ids("//item[comment()]") =~ "4"
+    assert ids("//section[sum(item/price) > 20]/item") =~ "1 2"
+    assert ids("//item[following-sibling::item]") =~ "1 3"
+    assert ids("//item[preceding-sibling::*[1]/@id mod 2 = 1]") =~ "2 4"
+si
+
+@test()
+functions() is
+    assert ids("//item[contains(name, 'al')]") =~ "2 3"
+    assert ids("//item[starts-with(name, 'C')]") =~ "1"
+    assert ids("//item[string-length(name) = 8]") =~ "4"
+    assert ids("//item[substring(name, 2, 3) = 'rea']") =~ "1"
+    assert ids("//item[substring-before(price, '.') = '14']") =~ "1"
+    assert ids("//item[substring-after(price, '.') = '95']") =~ "3"
+    assert ids("//item[translate(name, 'MEAL', 'meal') = 'meal']") =~ "3"
+    assert ids("//item[concat(@id, '-', name) = '3-Meal']") =~ "3"
+    assert ids("//item[round(price) = 15]") =~ "1"
+    assert ids("//item[floor(price) = 3]") =~ "4"
+    assert ids("//item[ceiling(price) = 5]") =~ "3"
+    assert ids("//*[count(*) = 2 and name() = 'section']") =~ "section section"
+    assert ids("//item[normalize-space('  a   b ') = 'a b'][1]") =~ "1 3"
+si
+
+@test()
+a_path_starts_at_the_element_it_is_used_on() is
+    let section = (shop().select("//section[2]")! |> first())!
+
+    assert section.select("item")!.count == 2
+    assert section.select("item[1]/name")! |> map(e => e.text) |> join(" ") =~ "Meal"
+    assert section.select(".//name")!.count == 2
+    assert section.select("//name")!.count == 4
+si
+
+@test()
+selected_elements_can_be_changed() is
+    let document = shop()
+
+    for item in document.select("//item[@stock > 15]")! do
+        item.remove()
+    od
+
+    assert document.select("//item")! |> map(e => e.attribute("id")!) |> join(" ") =~ "1 4"
+si
+
+@test()
+a_path_that_cant_be_used_is_an_error() is
+    for path in ["", "//", "//item[", "//item[]", "//item]", "//item/@id", "//name/text()", "1 + 1", "'text'", "count(//item)", "//item[foo()]", "//item[contains(name)]", "following::item", "//item item", "'open", "$x", copies("(", 5000)] do
+        assert is_bad(path) else path
+    od
+si

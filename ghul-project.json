@@ -1,0 +1,9 @@
+{
+    "name": "ghul-xml",
+    "kind": "library",
+    "targets": ["llvm", "wasm", "dotnet"],
+    "sources": ["src/**/*.ghul"],
+    "dependencies": {
+        "ghul-runtime": { "version": ">=63.14.1" }
+    }
+}

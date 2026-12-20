@@ -1,0 +1,1001 @@
+namespace Xml is
+    use default
+
+    // What the parser is reading from at the moment it starts on an entity's
+    // text, kept so that it can go back.
+    class _SUSPENDED(
+        text: string public,
+        at: int public,
+        source: _Source? public,
+        entity: _ENTITY? public,
+        open_count: int public
+    );
+
+    // An entity the document declares. `text` is null for one held elsewhere.
+    class _ENTITY(name: string public, text: string? public, is_unparsed: bool public) is
+        is_open: bool public
+    si
+
+    // What the document declares about an attribute of one kind of element.
+    class _ATTRIBUTE_RULE(name: string public, is_text: bool public, default_value: string? public);
+
+    // An element that has started and not ended.
+    class _OPEN(name: Name public, level: int public, replaced: LIST[(prefix: string, space: string?)]? public);
+
+    enum _Part is
+        START,
+        PROLOG,
+        CONTENT,
+        EPILOG
+    si
+
+    /// Reads a document one event at a time, without holding the rest of it.
+    class Reader is
+        _text: string
+        _at: int
+        _source: _Source?
+        _entity: _ENTITY?
+        _open_count: int
+        _suspended: STACK[_SUSPENDED]
+
+        // Where `_text` starts in the document, counted from 1.
+        _line: int
+        _column: int
+        _read_count: long
+        _expanded_count: long
+
+        _part: _Part
+        _has_doctype: bool
+        _open: LIST[_OPEN]
+        _ending: Name?
+        _waiting: string?
+        _spaces: MAP[string, string]
+
+        _entities: MAP[string, _ENTITY]
+        _parameters: MAP[string, _ENTITY]
+        _rules: MAP[string, LIST[_ATTRIBUTE_RULE]]
+        _notations: LIST[(name: string, public_id: string?, system_id: string?)]
+
+        // Whether declarations may exist that this reader hasn't seen, and
+        // whether it has passed over one already.
+        _may_miss_declarations: bool
+        _has_missed_declarations: bool
+
+        _version: string?
+        _encoding: string?
+        _is_standalone: bool
+        _doctype: string?
+        _uses_namespaces: bool
+
+        // Text made from entities is bounded once there is this much of it,
+        // at so many times the document read so far.
+        _FREE_EXPANSION: long static => 8_000_000L
+        _MOST_EXPANSION: long static => 10L
+
+        /// Reads a document from text.
+        init(text: string) is
+            init(_TEXT_SOURCE(text), true)
+        si
+
+        /// Reads a document from a stream, whose encoding the document says.
+        init(stream: IO.Stream) is
+            init(_BYTE_SOURCE(stream, 65536), true)
+        si
+
+        /// As the others, from any source, and with or without namespaces.
+        init(source: _Source, uses_namespaces: bool) is
+            _text = ""
+            _source = source
+            _suspended = STACK[_SUSPENDED]()
+            _open = LIST[_OPEN]()
+            _spaces = MAP[string, string]()
+            _entities = MAP[string, _ENTITY]()
+            _parameters = MAP[string, _ENTITY]()
+            _rules = MAP[string, LIST[_ATTRIBUTE_RULE]]()
+            _notations = LIST[(name: string, public_id: string?, system_id: string?)]()
+            _line = 1
+            _column = 1
+            _uses_namespaces = uses_namespaces
+            _spaces["xml"] = _XML_SPACE
+            _spaces["xmlns"] = _XMLNS_SPACE
+        si
+
+        _XML_SPACE: string static => "http://www.w3.org/XML/1998/namespace"
+        _XMLNS_SPACE: string static => "http://www.w3.org/2000/xmlns/"
+
+        /// The encoding the document declares, once the first event is read.
+        encoding: string? => _encoding
+
+        /// The root element's name as the document type declares it.
+        doctype: string? => _doctype
+
+        /// The notations declared so far.
+        notations: (name: string, public_id: string?, system_id: string?)[] => _notations
+
+        /// What to throw for something wrong with the document at this point.
+        failure(reason: string) -> Ghul.Exception => _fail(reason)
+
+        /// The next event, or null once the document has ended. Throws a
+        /// `ParseException` if the document isn't well-formed.
+        next() -> Event? is
+            if let name = _ending then
+                _ending = null
+                return _end(name)
+            elif let entity = _waiting then
+                _waiting = null
+                return Event.SKIPPED(entity)
+            fi
+
+            if _part == _Part.START then
+                _part = _Part.PROLOG
+                _declaration()
+            fi
+
+            return if _part == _Part.CONTENT then _content() else _outside() fi
+        si
+    si
+
+    // Characters, and where they come from.
+    partial Reader is
+        _fail(reason: string) -> Ghul.Exception is
+            // A failure inside an entity is reported where the document
+            // refers to it.
+            let text mut = _text, at mut = _at
+
+            for input in _suspended do
+                text = input.text
+                at = input.at
+            od
+
+            let line mut = _line, column mut = _column
+
+            for i in 0..min(at, text.length) do
+                if text[i] == '\n' then
+                    line = line + 1
+                    column = 1
+                else
+                    column = column + 1
+                fi
+            od
+
+            return ParseException(reason, line, column)
+        si
+
+        // Brings in the next piece after what is left of this one. False at
+        // the end of the document, or of an entity's text.
+        _more() -> bool is
+            if !_source? then
+                return false
+            fi
+
+            let piece: string? mut = null
+
+            try
+                piece = _source.next_piece()
+            catch e: _Unreadable
+                _at = _text.length
+                throw _fail(e.message)
+            yrt
+
+            if !piece? then
+                return false
+            fi
+
+            for i in 0.._at do
+                if _text[i] == '\n' then
+                    _line = _line + 1
+                    _column = 1
+                else
+                    _column = _column + 1
+                fi
+            od
+
+            _read_count = _read_count + long(_at)
+
+            _text = if _at == _text.length then piece else "{_text.substring(_at)}{piece}" fi
+            _at = 0
+
+            return true
+        si
+
+        // The character to read next, or -1 at the end of the input.
+        _peek() -> int =>
+            if _at < _text.length \/ _more() then int(_text[_at]) else -1 fi
+
+        _is_next(expected: string) -> bool is
+            while _text.length - _at < expected.length do
+                if !_more() then
+                    return false
+                fi
+            od
+
+            for i in 0..expected.length do
+                if _text[_at + i] != expected[i] then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _take(expected: string) -> bool is
+            if _is_next(expected) then
+                _at = _at + expected.length
+                return true
+            fi
+
+            return false
+        si
+
+        _expect(expected: string) is
+            if !_take(expected) then
+                throw _fail("expected '{expected}'")
+            fi
+        si
+
+        _skip_space() -> bool is
+            let is_found mut = false
+
+            while _CHARACTERS.is_space(_peek()) do
+                _at = _at + 1
+                is_found = true
+            od
+
+            return is_found
+        si
+
+        _expect_space() is
+            if !_skip_space() then
+                throw _fail("expected a space")
+            fi
+        si
+
+        _name(what: string) -> string is
+            if !_CHARACTERS.is_name_start(_peek()) then
+                throw _fail("expected {what}")
+            fi
+
+            return _name_token(what)
+        si
+
+        // One or more name characters.
+        _name_token(what: string) -> string is
+            let length mut = 0
+
+            do
+                if _at + length == _text.length then
+                    if !_more() then
+                        break
+                    fi
+                elif _CHARACTERS.is_name(int(_text[_at + length])) then
+                    length = length + 1
+                else
+                    break
+                fi
+            od
+
+            if length == 0 then
+                throw _fail("expected {what}")
+            fi
+
+            let result = _text.substring(_at, length)
+            _at = _at + length
+
+            return result
+        si
+
+        // A name that a colon may not be part of, where namespaces are used.
+        _plain_name(what: string) -> string is
+            let result = _name(what)
+
+            if _uses_namespaces /\ result.index_of(':') >= 0 then
+                throw _fail("'{result}' can't have a colon")
+            fi
+
+            return result
+        si
+
+        // The text up to `terminator`, which is passed.
+        _until(terminator: string, what: string) -> string is
+            let first = terminator[0]
+            let built: Text.StringBuilder? mut = null
+
+            do
+                let found = _text.index_of(first, _at)
+                let stop = if found < 0 then _text.length else found fi
+
+                if found >= 0 /\ !built? /\ _is_next_at(found, terminator) then
+                    let result = _text.substring(_at, found - _at)
+                    _at = found + terminator.length
+                    return result
+                fi
+
+                let builder = built ?? Text.StringBuilder()
+                built = builder
+                builder.append(_text, _at, stop - _at)
+                _at = stop
+
+                if _peek() < 0 then
+                    throw _fail("{what} isn't closed")
+                elif _take(terminator) then
+                    return builder.to_string()
+                elif _text[_at] == first then
+                    builder.append(first)
+                    _at = _at + 1
+                fi
+            od
+        si
+
+        _is_next_at(at: int, expected: string) -> bool is
+            if at + expected.length > _text.length then
+                return false
+            fi
+
+            for i in 0..expected.length do
+                if _text[at + i] != expected[i] then
+                    return false
+                fi
+            od
+
+            return true
+        si
+
+        _quoted(what: string) -> string is
+            let quote = _peek()
+
+            if quote != 0x22 /\ quote != 0x27 then
+                throw _fail("expected {what} in quotes")
+            fi
+
+            _at = _at + 1
+
+            return _until(if quote == 0x22 then "\"" else "'" fi, what)
+        si
+
+        // Reads an entity's text next, and then goes back to this input.
+        _enter(entity: _ENTITY, text: string) is
+            if entity.is_open then
+                throw _fail("entity '{entity.name}' refers to itself")
+            fi
+
+            _expanded_count = _expanded_count + 1L + long(text.length)
+
+            if _expanded_count > _FREE_EXPANSION /\ _expanded_count > _MOST_EXPANSION * _document_count then
+                throw _fail("entities expand to too much text")
+            fi
+
+            _suspended.push(_SUSPENDED(_text, _at, _source, _entity, _open_count))
+
+            entity.is_open = true
+            _text = text
+            _at = 0
+            _source = null
+            _entity = entity
+            _open_count = _open.count
+        si
+
+        _document_count: long is
+            let at mut = _at
+
+            for input in _suspended do
+                at = input.at
+            od
+
+            return _read_count + long(at)
+        si
+
+        _leave() is
+            if _entity? then
+                _entity.is_open = false
+            fi
+
+            let input = _suspended.pop()
+
+            _text = input.text
+            _at = input.at
+            _source = input.source
+            _entity = input.entity
+            _open_count = input.open_count
+        si
+    si
+
+    // The document outside its root element.
+    partial Reader is
+        _declaration() is
+            if !_is_next("<?xml") then
+                return
+            fi
+
+            // It might be an instruction whose name starts with xml.
+            while _text.length - _at < 6 /\ _more() do
+            od
+
+            if _text.length - _at < 6 \/ !_CHARACTERS.is_space(int(_text[_at + 5])) then
+                return
+            fi
+
+            _at = _at + 5
+            _skip_space()
+            _expect("version")
+
+            let version = _setting("the version")
+
+            if version.length < 3 \/ !version.starts_with("1.") \/ !(version.substring(2) |> all(c => c >= '0' /\ c <= '9')) then
+                throw _fail("version '{version}' isn't supported")
+            fi
+
+            _version = version
+
+            let has_space mut = _skip_space()
+
+            if has_space /\ _take("encoding") then
+                let name = _setting("the encoding")
+
+                if
+                    name.length == 0 \/ !_is_letter(name[0]) \/
+                    !(name |> all(c => _is_letter(c) \/ (c >= '0' /\ c <= '9') \/ c == '.' \/ c == '_' \/ c == '-'))
+                then
+                    throw _fail("'{name}' isn't an encoding's name")
+                fi
+
+                _encoding = name
+
+                try
+                    _source!.check_encoding(name)
+                catch e: _Unreadable
+                    throw _fail(e.message)
+                yrt
+
+                has_space = _skip_space()
+            fi
+
+            if has_space /\ _take("standalone") then
+                let value = _setting("standalone")
+
+                if value !~ "yes" /\ value !~ "no" then
+                    throw _fail("standalone has to be yes or no")
+                fi
+
+                _is_standalone = value =~ "yes"
+                _skip_space()
+            fi
+
+            _expect("?>")
+        si
+
+        _is_letter(c: char) -> bool static => (c >= 'a' /\ c <= 'z') \/ (c >= 'A' /\ c <= 'Z')
+
+        _setting(what: string) -> string is
+            _skip_space()
+            _expect("=")
+            _skip_space()
+            return _quoted(what)
+        si
+
+        _outside() -> Event? is
+            do
+                _skip_space()
+
+                if _peek() < 0 then
+                    if _part == _Part.PROLOG then
+                        throw _fail("the document doesn't have an element")
+                    fi
+
+                    return null
+                elif _peek() != 0x3C then
+                    throw _fail("text isn't allowed outside the root element")
+                elif _take("<!--") then
+                    return _comment()
+                elif _take("<?") then
+                    return _instruction()
+                elif _is_next("<!DOCTYPE") /\ _part == _Part.PROLOG /\ !_has_doctype then
+                    _has_doctype = true
+                    _document_type()
+                elif _is_next("<!") then
+                    throw _fail("'<!' isn't allowed here")
+                elif _part == _Part.EPILOG then
+                    throw _fail("a document has only one root element")
+                else
+                    _part = _Part.CONTENT
+                    _at = _at + 1
+                    return _start()
+                fi
+            od
+        si
+
+        _comment() -> Event is
+            let text = _until("--", "the comment")
+
+            if !_take(">") then
+                throw _fail("'--' isn't allowed in a comment")
+            fi
+
+            return Event.COMMENT(text)
+        si
+
+        _instruction() -> Event is
+            let target = _plain_name("the instruction's name")
+
+            if target.to_lower() =~ "xml" then
+                throw _fail("an XML declaration has to come first in the document")
+            fi
+
+            if _take("?>") then
+                return Event.INSTRUCTION(target, "")
+            fi
+
+            _expect_space()
+
+            return Event.INSTRUCTION(target, _until("?>", "the instruction"))
+        si
+    si
+
+    // The document inside its root element.
+    partial Reader is
+        _content() -> Event? is
+            let text: Text.StringBuilder? mut = null
+            let short: string? mut = null
+
+            do
+                let c = _peek()
+
+                if c < 0 then
+                    if _suspended.count == 0 then
+                        throw _fail("element '{_open[_open.count - 1].name}' isn't closed")
+                    elif _open.count != _open_count then
+                        throw _fail("element '{_open[_open.count - 1].name}' isn't closed in the entity it starts in")
+                    fi
+
+                    _leave()
+                elif c == 0x26 then
+                    let builder = _builder(text, short)
+                    text = builder
+                    short = null
+
+                    if let skipped = _reference(builder) then
+                        // Anything before the reference is an event of its
+                        // own, and comes first.
+                        if builder.length > 0 then
+                            _waiting = skipped
+                            return Event.TEXT(builder.to_string())
+                        fi
+
+                        return Event.SKIPPED(skipped)
+                    fi
+                elif c == 0x3C then
+                    if _take("<![CDATA[") then
+                        let builder = _builder(text, short)
+                        text = builder
+                        short = null
+                        builder.append(_until("]]>", "the CDATA section"))
+                        continue
+                    fi
+
+                    if let run = short then
+                        return Event.TEXT(run)
+                    elif text? /\ text.length > 0 then
+                        return Event.TEXT(text.to_string())
+                    fi
+
+                    return _markup()
+                else
+                    let run = _run()
+
+                    if !text? /\ !short? then
+                        short = run
+                    else
+                        let builder = _builder(text, short)
+                        text = builder
+                        short = null
+                        builder.append(run)
+                    fi
+                fi
+            od
+        si
+
+        _builder(text: Text.StringBuilder?, short: string?) -> Text.StringBuilder static is
+            let result = text ?? Text.StringBuilder()
+
+            if short? then
+                result.append(short)
+            fi
+
+            return result
+        si
+
+        // Text up to the next markup or reference, or the end of the piece.
+        _run() -> string is
+            let i mut = _at
+
+            while i < _text.length do
+                let c = _text[i]
+
+                if c == '<' \/ c == '&' then
+                    break
+                elif c == ']' then
+                    // Only a whole ']]>' is wrong, so see enough to tell.
+                    if i + 2 >= _text.length /\ _source? then
+                        let length = i - _at
+
+                        if _more() then
+                            i = _at + length
+                            continue
+                        fi
+                    fi
+
+                    if _is_next_at(i, "]]>") then
+                        _at = i
+                        throw _fail("']]>' isn't allowed in text")
+                    fi
+                fi
+
+                i = i + 1
+            od
+
+            let result = _text.substring(_at, i - _at)
+            _at = i
+
+            return result
+        si
+
+        _markup() -> Event is
+            if _take("</") then
+                let written = _name("the element's name")
+                _skip_space()
+                _expect(">")
+
+                let open = _open[_open.count - 1]
+
+                if open.name.written !~ written then
+                    throw _fail("expected '</{open.name}>', found '</{written}>'")
+                elif open.level != _suspended.count then
+                    throw _fail("element '{written}' doesn't end in the entity it starts in")
+                fi
+
+                return _end(open.name)
+            elif _take("<!--") then
+                return _comment()
+            elif _take("<?") then
+                return _instruction()
+            elif _is_next("<!") then
+                throw _fail("'<!' isn't allowed here")
+            fi
+
+            _at = _at + 1
+
+            return _start()
+        si
+
+        _end(name: Name) -> Event is
+            let open = _open[_open.count - 1]
+            _open.remove_at(_open.count - 1)
+
+            if let replaced = open.replaced then
+                for i in 1::replaced.count do
+                    let (prefix, space) = replaced[replaced.count - i]
+
+                    if space? then
+                        _spaces[prefix] = space
+                    else
+                        _spaces.remove(prefix)
+                    fi
+                od
+            fi
+
+            if _open.count == 0 then
+                _part = _Part.EPILOG
+            fi
+
+            return Event.END(name)
+        si
+
+        _start() -> Event is
+            let written = _name("an element's name")
+            let names = LIST[string]()
+            let values = LIST[string]()
+            let is_empty mut = false
+            let rules: LIST[_ATTRIBUTE_RULE]? mut = null
+
+            if _rules.contains_key(written) then
+                rules = _rules[written]
+            fi
+
+            do
+                let has_space = _skip_space()
+
+                if _take(">") then
+                    break
+                elif _take("/>") then
+                    is_empty = true
+                    break
+                elif !has_space then
+                    throw _fail("expected a space, '>' or '/>'")
+                fi
+
+                let name = _name("an attribute's name")
+                _skip_space()
+                _expect("=")
+                _skip_space()
+
+                names.add(name)
+                values.add(_attribute_value(rules? /\ rules |> any(rule => rule.name =~ name /\ !rule.is_text)))
+            od
+
+            _check_distinct(names)
+
+            if rules? then
+                for rule in rules do
+                    if let value = rule.default_value /\ !names.contains(rule.name) then
+                        names.add(rule.name)
+                        values.add(value)
+                    fi
+                od
+            fi
+
+            let replaced = if _uses_namespaces then _declare_spaces(names, values) else null fi
+            let name = _resolve(written, true)
+            let attributes = Collections.LIST[Attribute](names.count)
+
+            for i in 0..names.count do
+                attributes.add(Attribute(_resolve(names[i], false), values[i]))
+            od
+
+            // Two prefixes for one namespace can give one name twice.
+            if replaced? \/ names |> count(n => n.index_of(':') > 0) > 1 then
+                _check_distinct(
+                    attributes
+                        |> filter(a => a.name.prefix.length > 0)
+                        |> map(a => "{a.name.local} {a.name.space}")
+                        |> LIST())
+            fi
+
+            _open.add(_OPEN(name, _suspended.count, replaced))
+
+            if is_empty then
+                _ending = name
+            fi
+
+            return Event.START(name, attributes)
+        si
+
+        _check_distinct(names: LIST[string]) is
+            if names.count > 8 then
+                let seen = SET[string]()
+
+                for name in names do
+                    if !seen.add(name) then
+                        throw _fail("attribute '{name}' is given twice")
+                    fi
+                od
+            else
+                for i in 1..names.count do
+                    for j in 0..i do
+                        if names[i] =~ names[j] then
+                            throw _fail("attribute '{names[i]}' is given twice")
+                        fi
+                    od
+                od
+            fi
+        si
+
+        // Declares what this element's attributes say about namespaces, and
+        // returns what each prefix meant before.
+        _declare_spaces(names: LIST[string], values: LIST[string]) -> LIST[(prefix: string, space: string?)]? is
+            let replaced: LIST[(prefix: string, space: string?)]? mut = null
+
+            for i in 0..names.count do
+                let name = names[i], space = values[i]
+
+                if !name.starts_with("xmlns") \/ (name.length > 5 /\ name[5] != ':') then
+                    continue
+                fi
+
+                let prefix = if name.length > 5 then name.substring(6) else "" fi
+
+                if name.length > 5 /\ (prefix.length == 0 \/ space.length == 0) then
+                    throw _fail("'{name}' has to name a namespace")
+                elif prefix =~ "xmlns" \/ space =~ _XMLNS_SPACE \/ (prefix =~ "xml") != (space =~ _XML_SPACE) then
+                    throw _fail("'{name}' can't be declared as '{space}'")
+                fi
+
+                let before = if _spaces.contains_key(prefix) then _spaces[prefix] else null fi
+                let undo = replaced ?? LIST[(prefix: string, space: string?)]()
+
+                undo.add((prefix, before))
+                replaced = undo
+                _spaces[prefix] = space
+            od
+
+            return replaced
+        si
+
+        _resolve(written: string, is_element: bool) -> Name is
+            if !_uses_namespaces then
+                return Name(written, "", written, "")
+            fi
+
+            let colon = written.index_of(':')
+
+            if colon < 0 then
+                let space =
+                    if is_element /\ _spaces.contains_key("") then _spaces[""]
+                    elif !is_element /\ written =~ "xmlns" then _XMLNS_SPACE
+                    else ""
+                    fi
+
+                return Name(written, "", written, space)
+            fi
+
+            let prefix = written.substring(0, colon), local = written.substring(colon + 1)
+
+            if
+                prefix.length == 0 \/ local.length == 0 \/
+                !_CHARACTERS.is_name_start(int(local[0])) \/ local.index_of(':') >= 0
+            then
+                throw _fail("'{written}' isn't a prefix and a name")
+            elif !_spaces.contains_key(prefix) \/ (is_element /\ prefix =~ "xmlns") then
+                throw _fail("prefix '{prefix}' isn't declared")
+            fi
+
+            return Name(written, prefix, local, _spaces[prefix])
+        si
+    si
+
+    // References, and the values that hold them.
+    partial Reader is
+        // Adds what a reference in text stands for, or starts reading it. The
+        // entity's name if its text isn't known.
+        _reference(text: Text.StringBuilder) -> string? is
+            _at = _at + 1
+
+            if _take("#") then
+                _append_point(text, _character())
+                return null
+            fi
+
+            let name = _entity_name()
+
+            if let c = _predefined(name) then
+                text.append(c)
+                return null
+            fi
+
+            let entity = _find(name)
+
+            if !entity? \/ !entity.text? then
+                return name
+            fi
+
+            _enter(entity, entity.text)
+
+            return null
+        si
+
+        _entity_name() -> string is
+            let name = _plain_name("an entity's name")
+            _expect(";")
+            return name
+        si
+
+        // The number of a character reference, whose '&#' is already read.
+        _character() -> int is
+            let base = if _take("x") then 16 else 10 fi
+            let result mut = 0
+            let count mut = 0
+
+            do
+                let c = _peek()
+
+                let digit =
+                    if c >= 0x30 /\ c <= 0x39 then c - 0x30
+                    elif base == 16 /\ c >= 0x61 /\ c <= 0x66 then c - 0x57
+                    elif base == 16 /\ c >= 0x41 /\ c <= 0x46 then c - 0x37
+                    else break
+                    fi
+
+                result = min(result * base + digit, 0x110000)
+                count = count + 1
+                _at = _at + 1
+            od
+
+            if count == 0 then
+                throw _fail("expected a character's number")
+            fi
+
+            _expect(";")
+
+            if !_CHARACTERS.is_allowed(result) then
+                throw _fail("character U+{result:X4} isn't allowed")
+            fi
+
+            return result
+        si
+
+        _predefined(name: string) -> char? static =>
+            case name
+            when "lt" then '<'
+            when "gt" then '>'
+            when "amp" then '&'
+            when "apos" then '\''
+            when "quot" then '"'
+            else null
+            esac
+
+        // The entity with this name, or null if it might be declared where
+        // this reader doesn't look.
+        _find(name: string) -> _ENTITY? is
+            if _entities.contains_key(name) then
+                let entity = _entities[name]
+
+                if entity.is_unparsed then
+                    throw _fail("entity '{name}' isn't text")
+                fi
+
+                return entity
+            elif !_may_miss_declarations \/ _is_standalone then
+                throw _fail("entity '{name}' isn't declared")
+            fi
+
+            return null
+        si
+
+        _attribute_value(is_list: bool) -> string is
+            let quote = _peek()
+
+            if quote != 0x22 /\ quote != 0x27 then
+                throw _fail("expected a value in quotes")
+            fi
+
+            _at = _at + 1
+
+            let value = Text.StringBuilder()
+            let level = _suspended.count
+
+            do
+                let c = _peek()
+
+                if c < 0 then
+                    if _suspended.count == level then
+                        throw _fail("the value isn't closed")
+                    fi
+
+                    _leave()
+                elif c == quote /\ _suspended.count == level then
+                    _at = _at + 1
+                    break
+                elif c == 0x3C then
+                    throw _fail("'<' isn't allowed in a value")
+                elif c == 0x26 then
+                    if let name = _reference(value) /\ _entities.contains_key(name) then
+                        throw _fail("a value can't use '{name}', which is held in another file")
+                    fi
+                elif _CHARACTERS.is_space(c) then
+                    value.append(' ')
+                    _at = _at + 1
+                else
+                    let start = _at
+                    let i mut = _at + 1
+
+                    while i < _text.length do
+                        let next = int(_text[i])
+
+                        if next == quote \/ next == 0x3C \/ next == 0x26 \/ _CHARACTERS.is_space(next) then
+                            break
+                        fi
+
+                        i = i + 1
+                    od
+
+                    value.append(_text, start, i - start)
+                    _at = i
+                fi
+            od
+
+            return if is_list then _collapsed(value.to_string()) else value.to_string() fi
+        si
+
+        // Without spaces at either end, and with one between words.
+        _collapsed(value: string) -> string static =>
+            value.split([' ']) |> filter(word => word.length > 0) |> join(" ")
+    si
+si

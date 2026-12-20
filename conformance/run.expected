@@ -1,0 +1,74 @@
+FAIL [XML 1.0: not-wf needing other files] not-wf-not-sa-001: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-not-sa-003: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-not-sa-004: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-not-sa-006: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-not-sa-007: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-not-sa-008: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-not-sa-009: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-ext-sa-001: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-ext-sa-002: accepted
+FAIL [XML 1.0: not-wf needing other files] not-wf-ext-sa-003: accepted
+FAIL [XML 1.0: not-wf needing other files] cond01: accepted
+FAIL [XML 1.0: not-wf needing other files] cond02: accepted
+FAIL [XML 1.0: not-wf needing other files] decl01: accepted
+FAIL [XML 1.0: not-wf needing other files] dtd07: accepted
+FAIL [XML 1.0: not-wf needing other files] encoding07: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p09fail1: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p09fail2: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p30fail1: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p31fail1: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p61fail1: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p62fail1: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p62fail2: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p63fail1: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p63fail2: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p64fail1: accepted
+FAIL [XML 1.0: not-wf needing other files] o-p64fail2: accepted
+DIFF [XML 1.0: valid] ibm-valid-P29-ibm29v01.xml
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-p28a-ibm28an01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P30-ibm30n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P31-ibm31n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P61-ibm61n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n02.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n03.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n04.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n05.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n06.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n07.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P62-ibm62n08.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P63-ibm63n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P63-ibm63n02.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P63-ibm63n03.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P63-ibm63n04.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P63-ibm63n05.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P63-ibm63n06.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P63-ibm63n07.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P64-ibm64n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P64-ibm64n02.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P64-ibm64n03.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P65-ibm65n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P65-ibm65n02.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P77-ibm77n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P77-ibm77n02.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P77-ibm77n03.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P77-ibm77n04.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P78-ibm78n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P78-ibm78n02.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P79-ibm79n01.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] ibm-not-wf-P79-ibm79n02.xml: accepted
+FAIL [XML 1.0: not-wf needing other files] rmt-e2e-38: accepted
+XML 1.0: error: 6 passed, 0 failed
+XML 1.0: error needing other files: 18 passed, 0 failed
+XML 1.0: invalid: 158 passed, 0 failed
+XML 1.0: invalid needing other files: 54 passed, 0 failed
+XML 1.0: not-wf: 927 passed, 0 failed
+XML 1.0: not-wf needing other files: 7 passed, 59 failed
+XML 1.0: valid: 594 passed, 0 failed
+XML 1.0: valid needing other files: 127 passed, 0 failed
+namespaces: error: 3 passed, 0 failed
+namespaces: invalid: 17 passed, 0 failed
+namespaces: not-wf: 24 passed, 0 failed
+namespaces: valid: 7 passed, 0 failed
+canonical output: 262 compared, 1 different
+1861 written and read back, 1861 the same, 1217 not read

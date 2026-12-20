@@ -1,0 +1,358 @@
+namespace Xml is
+    use default
+
+    // A parsed XPath expression.
+    union _Path is
+        NUMBER(value: double)
+        TEXT(value: string)
+        CALL(name: string, arguments: LIST[_Path])
+        NEGATE(operand: _Path)
+        BINARY(operation: string, left: _Path, right: _Path)
+
+        // A path from `start`, or from where the expression is used if that
+        // is null, or from the document if it is absolute.
+        STEPS(start: _Path?, is_absolute: bool, filters: LIST[_Path], steps: LIST[_STEP])
+    si
+
+    enum _Axis is
+        CHILD,
+        DESCENDANT,
+        DESCENDANT_OR_SELF,
+        SELF,
+        PARENT,
+        ANCESTOR,
+        ANCESTOR_OR_SELF,
+        FOLLOWING_SIBLING,
+        PRECEDING_SIBLING,
+        ATTRIBUTE
+    si
+
+    // One step of a path. `test` is a name, `*`, `text()`, `comment()` or
+    // `node()`.
+    class _STEP(axis: _Axis public, test: string public, filters: LIST[_Path] public);
+
+    class _BadPath(reason: string): Ghul.Exception is
+        super(reason)
+    si
+
+    // Reads XPath 1.0, without variables, and without the axes and functions
+    // that aren't in the lists here.
+    class _PATH_PARSER(path: string) is
+        _tokens: LIST[string]
+        _at: int
+        _depth: int
+
+        // Each level of nesting is several calls deep here.
+        _MOST_DEPTH: int static => 100
+
+        init(..) is
+            _tokens = LIST[string]()
+        si
+
+        parse() -> _Path is
+            _split()
+
+            let result = _binary(0)
+
+            if _at < _tokens.count then
+                throw _bad("'{_tokens[_at]}' isn't expected")
+            fi
+
+            return result
+        si
+
+        _bad(reason: string) -> Ghul.Exception => _BadPath("{reason} in '{path}'")
+
+        // A name keeps its colon and prefix, and text keeps its first quote.
+        _split() is
+            let i mut = 0
+
+            while i < path.length do
+                let c = int(path[i])
+                let start = i
+
+                if _CHARACTERS.is_space(c) then
+                    i = i + 1
+                    continue
+                elif c == 0x22 \/ c == 0x27 then
+                    let finish = path.index_of(path[i], i + 1)
+
+                    if finish < 0 then
+                        throw _bad("text isn't closed")
+                    fi
+
+                    _tokens.add(path.substring(i, finish - i))
+                    i = finish + 1
+                    continue
+                elif _is_digit(i) \/ (c == 0x2E /\ _is_digit(i + 1)) then
+                    while _is_digit(i) do
+                        i = i + 1
+                    od
+
+                    if i < path.length /\ path[i] == '.' then
+                        i = i + 1
+
+                        while _is_digit(i) do
+                            i = i + 1
+                        od
+                    fi
+                elif c != 0x3A /\ _CHARACTERS.is_name_start(c) then
+                    while i < path.length /\ _CHARACTERS.is_name(int(path[i])) /\ !_is_at(i, "::") do
+                        i = i + 1
+                    od
+                elif _is_at(i, "//") \/ _is_at(i, "::") \/ _is_at(i, "..") \/ _is_at(i, "!=") \/ _is_at(i, "<=") \/ _is_at(i, ">=") then
+                    i = i + 2
+                elif "/@.*()[],|+-=<>".index_of(path[i]) >= 0 then
+                    i = i + 1
+                else
+                    throw _bad("'{path[i]}' isn't expected")
+                fi
+
+                _tokens.add(path.substring(start, i - start))
+            od
+        si
+
+        _is_digit(i: int) -> bool => i < path.length /\ path[i] >= '0' /\ path[i] <= '9'
+
+        _is_at(i: int, text: string) -> bool =>
+            i + text.length <= path.length /\ path.substring(i, text.length) =~ text
+
+        _next: string => if _at < _tokens.count then _tokens[_at] else "" fi
+
+        _after_next: string => if _at + 1 < _tokens.count then _tokens[_at + 1] else "" fi
+
+        _take(token: string) -> bool is
+            if _next =~ token then
+                _at = _at + 1
+                return true
+            fi
+
+            return false
+        si
+
+        _expect(token: string) is
+            if !_take(token) then
+                throw _bad(if _next.length == 0 then "'{token}' is missing" else "expected '{token}', found '{_next}'" fi)
+            fi
+        si
+
+        // How tightly an operator holds, or -1 for anything else.
+        _level(token: string) -> int static =>
+            case token
+            when "or" then 0
+            when "and" then 1
+            when "=", "!=" then 2
+            when "<", "<=", ">", ">=" then 3
+            when "+", "-" then 4
+            when "*", "div", "mod" then 5
+            else -1
+            esac
+
+        _binary(level: int) -> _Path is
+            if level > 5 then
+                return _unary()
+            fi
+
+            let result mut = _binary(level + 1)
+
+            while _level(_next) == level do
+                let operation = _next
+                _at = _at + 1
+                result = _Path.BINARY(operation, result, _binary(level + 1))
+            od
+
+            return result
+        si
+
+        _unary() -> _Path is
+            // Everything that can hold an expression comes through here.
+            _depth = _depth + 1
+
+            if _depth > _MOST_DEPTH then
+                throw _bad("too much nesting")
+            fi
+
+            let result mut = if _take("-") then _Path.NEGATE(_unary()) else _steps() fi
+
+            while _take("|") do
+                result = _Path.BINARY("|", result, _steps())
+            od
+
+            _depth = _depth - 1
+
+            return result
+        si
+
+        _steps() -> _Path is
+            let start: _Path? mut = null
+            let steps = LIST[_STEP]()
+            let filters = LIST[_Path]()
+            let first = _next
+            let is_absolute = first =~ "/" \/ first =~ "//"
+
+            if !is_absolute then
+                start = _primary()
+
+                if start? then
+                    _filters(filters)
+
+                    if _next !~ "/" /\ _next !~ "//" then
+                        return if filters.count == 0 then start else _Path.STEPS(start, false, filters, steps) fi
+                    fi
+                else
+                    steps.add(_step())
+                fi
+            elif _take("/") then
+                if !_is_step() then
+                    return _Path.STEPS(null, true, filters, steps)
+                fi
+
+                steps.add(_step())
+            fi
+
+            do
+                if _take("//") then
+                    steps.add(_STEP(_Axis.DESCENDANT_OR_SELF, "node()", LIST[_Path]()))
+                elif !_take("/") then
+                    return _Path.STEPS(start, is_absolute, filters, steps)
+                fi
+
+                steps.add(_step())
+            od
+        si
+
+        // Text, a number, a call or an expression in parentheses: anything
+        // that isn't a step of a path.
+        _primary() -> _Path? is
+            let token = _next
+
+            if token.length == 0 then
+                throw _bad("something is missing at the end")
+            elif token[0] == '"' \/ token[0] == '\'' then
+                _at = _at + 1
+                return _Path.TEXT(token.substring(1))
+            elif (token[0] >= '0' /\ token[0] <= '9') \/ (token[0] == '.' /\ token.length > 1 /\ token !~ "..") then
+                _at = _at + 1
+                return _Path.NUMBER(double.parse(token))
+            elif _take("(") then
+                let inner = _binary(0)
+                _expect(")")
+                return inner
+            elif _after_next !~ "(" \/ _is_node_test(token) then
+                return null
+            fi
+
+            let arguments = LIST[_Path]()
+            _at = _at + 2
+
+            if !_take(")") then
+                do
+                    arguments.add(_binary(0))
+
+                    if _take(")") then
+                        break
+                    fi
+
+                    _expect(",")
+                od
+            fi
+
+            _check_call(token, arguments.count)
+
+            return _Path.CALL(token, arguments)
+        si
+
+        _check_call(name: string, count: int) is
+            let (least, most) =
+                case name
+                when "last", "position", "true", "false" then (0, 0)
+                when "string", "number", "string-length", "normalize-space", "name", "local-name", "namespace-uri" then (0, 1)
+                when "count", "sum", "not", "boolean", "floor", "ceiling", "round" then (1, 1)
+                when "contains", "starts-with", "substring-before", "substring-after" then (2, 2)
+                when "substring" then (2, 3)
+                when "translate" then (3, 3)
+                when "concat" then (2, 1000)
+                else throw _bad("function '{name}' isn't supported")
+                esac
+
+            if count < least \/ count > most then
+                throw _bad("'{name}' can't take {count} arguments")
+            fi
+        si
+
+        _is_node_test(name: string) -> bool static =>
+            name =~ "text" \/ name =~ "node" \/ name =~ "comment"
+
+        _is_step() -> bool is
+            let token = _next
+
+            return
+                token.length > 0 /\
+                (token =~ "." \/ token =~ ".." \/ token =~ "@" \/ token =~ "*" \/ _CHARACTERS.is_name_start(int(token[0])))
+        si
+
+        _step() -> _STEP is
+            let filters = LIST[_Path]()
+
+            if !_is_step() then
+                throw _bad(if _next.length == 0 then "a step is missing at the end" else "'{_next}' isn't expected" fi)
+            elif _take(".") then
+                return _STEP(_Axis.SELF, "node()", filters)
+            elif _take("..") then
+                return _STEP(_Axis.PARENT, "node()", filters)
+            fi
+
+            let axis mut = _Axis.CHILD
+
+            if _take("@") then
+                axis = _Axis.ATTRIBUTE
+            elif _after_next =~ "::" then
+                axis = _axis(_next)
+                _at = _at + 2
+            fi
+
+            if !_is_step() \/ _next =~ "." \/ _next =~ ".." \/ _next =~ "@" then
+                throw _bad("a name is missing")
+            fi
+
+            let test mut = _next
+            _at = _at + 1
+
+            if _next =~ "(" then
+                if !_is_node_test(test) then
+                    throw _bad("'{test}()' isn't supported")
+                fi
+
+                _at = _at + 1
+                _expect(")")
+                test = "{test}()"
+            fi
+
+            _filters(filters)
+
+            return _STEP(axis, test, filters)
+        si
+
+        _filters(filters: LIST[_Path]) is
+            while _take("[") do
+                filters.add(_binary(0))
+                _expect("]")
+            od
+        si
+
+        _axis(name: string) -> _Axis =>
+            case name
+            when "child" then _Axis.CHILD
+            when "descendant" then _Axis.DESCENDANT
+            when "descendant-or-self" then _Axis.DESCENDANT_OR_SELF
+            when "self" then _Axis.SELF
+            when "parent" then _Axis.PARENT
+            when "ancestor" then _Axis.ANCESTOR
+            when "ancestor-or-self" then _Axis.ANCESTOR_OR_SELF
+            when "following-sibling" then _Axis.FOLLOWING_SIBLING
+            when "preceding-sibling" then _Axis.PRECEDING_SIBLING
+            when "attribute" then _Axis.ATTRIBUTE
+            else throw _bad("axis '{name}' isn't supported")
+            esac
+    si
+si

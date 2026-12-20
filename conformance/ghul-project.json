@@ -1,0 +1,10 @@
+{
+    "name": "conformance",
+    "kind": "program",
+    "targets": ["llvm", "wasm", "dotnet"],
+    "sources": ["*.ghul"],
+    "dependencies": {
+        "ghul-runtime": { "version": ">=63.14.1" },
+        "ghul-xml": { "path": ".." }
+    }
+}

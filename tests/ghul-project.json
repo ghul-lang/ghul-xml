@@ -1,0 +1,19 @@
+{
+    "name": "ghul-xml-tests",
+    "kind": "program",
+    "targets": ["llvm", "wasm"],
+    "sources": ["program.ghul"],
+    "dependencies": {
+        "ghul-runtime": { "version": ">=63.14.1" },
+        "ghul-xml": { "path": ".." }
+    },
+    "test": {
+        "sources": ["*_tests.ghul"],
+        "dependencies": {
+            "ghul-testing": {
+                "git": "https://github.com/ghul-lang/ghul-testing",
+                "version": ">=0.7.0"
+            }
+        }
+    }
+}

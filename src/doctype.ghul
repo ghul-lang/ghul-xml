@@ -1,0 +1,384 @@
+namespace Xml is
+    use default
+
+    // The document type declaration. Nothing is checked against it: it is
+    // read for the entities, the default values and the kinds of attribute
+    // that change what the document says.
+    partial Reader is
+        _document_type() is
+            _expect("<!DOCTYPE")
+            _expect_space()
+            _doctype = _name("the root element's name")
+
+            if _skip_space() /\ (_is_next("SYSTEM") \/ _is_next("PUBLIC")) then
+                _external_id(true)
+                _may_miss_declarations = true
+                _skip_space()
+            fi
+
+            if _take("[") then
+                _declarations()
+                _skip_space()
+            fi
+
+            _expect(">")
+        si
+
+        _declarations() is
+            let level = _suspended.count
+
+            do
+                _skip_space()
+
+                if _peek() < 0 then
+                    if _suspended.count == level then
+                        throw _fail("the document type isn't closed")
+                    fi
+
+                    _leave()
+                elif _suspended.count == level /\ _take("]") then
+                    return
+                elif _take("%") then
+                    _parameter_reference()
+                elif _take("<!--") then
+                    _comment()
+                elif _take("<?") then
+                    _instruction()
+                elif _take("<!ENTITY") then
+                    _entity_declaration()
+                elif _take("<!ATTLIST") then
+                    _attributes_declaration()
+                elif _take("<!ELEMENT") then
+                    _element_declaration()
+                elif _take("<!NOTATION") then
+                    _notation_declaration()
+                else
+                    throw _fail("expected a declaration")
+                fi
+            od
+        si
+
+        _parameter_reference() is
+            let name = _entity_name()
+
+            _may_miss_declarations = true
+
+            if _parameters.contains_key(name) then
+                let entity = _parameters[name]
+
+                if let text = entity.text then
+                    _enter(entity, text)
+                    return
+                fi
+            fi
+
+            _has_missed_declarations = true
+        si
+
+        // What follows a declaration that wasn't read might contradict it,
+        // so it doesn't count unless the document says that it can't.
+        _counts: bool => !_has_missed_declarations \/ _is_standalone
+
+        // The two identifiers: the system one is null only where the caller
+        // allows a public one alone.
+        _external_id(needs_system: bool) -> (public_id: string?, system_id: string?) is
+            if _take("SYSTEM") then
+                _expect_space()
+                return (null, _quoted("a system identifier"))
+            fi
+
+            _expect("PUBLIC")
+            _expect_space()
+
+            let public_id = _quoted("a public identifier")
+
+            if !(public_id |> all(c => _CHARACTERS.is_public_id(int(c)))) then
+                throw _fail("a public identifier can't have that character")
+            fi
+
+            let has_space = _skip_space()
+
+            if !needs_system /\ _peek() == 0x3E then
+                return (public_id, null)
+            elif !has_space then
+                throw _fail("expected a space")
+            fi
+
+            return (public_id, _quoted("a system identifier"))
+        si
+
+        _entity_declaration() is
+            _expect_space()
+
+            let is_parameter = _take("%")
+
+            if is_parameter then
+                _expect_space()
+            fi
+
+            let name = _plain_name("an entity's name")
+            _expect_space()
+
+            let text: string? mut = null
+            let is_unparsed mut = false
+
+            if _peek() == 0x22 \/ _peek() == 0x27 then
+                text = _entity_value()
+            else
+                _external_id(true)
+
+                let has_space = _skip_space()
+
+                if !is_parameter /\ has_space /\ _take("NDATA") then
+                    _expect_space()
+                    _plain_name("a notation's name")
+                    is_unparsed = true
+                fi
+            fi
+
+            _skip_space()
+            _expect(">")
+
+            let entities = if is_parameter then _parameters else _entities fi
+
+            // The first declaration of a name is the one that holds.
+            if _counts /\ !entities.contains_key(name) then
+                entities[name] = _ENTITY(name, text, is_unparsed)
+            fi
+
+            if !is_parameter /\ text? then
+                _check_predefined(name, text)
+            fi
+        si
+
+        // A document may declare the five entities that every document has,
+        // but only as what they already are.
+        _check_predefined(name: string, text: string) is
+            if let c = _predefined(name) then
+                let is_same =
+                    text =~ "&#{int(c)};" \/ text.to_lower() =~ "&#x{int(c):x};" \/
+                    (c != '<' /\ c != '&' /\ text =~ "{c}")
+
+                if !is_same then
+                    throw _fail("entity '{name}' can't be declared as something else")
+                fi
+            fi
+        si
+
+        // Character references are replaced here, and entity references kept
+        // for when the entity is used.
+        _entity_value() -> string is
+            let quote = _peek()
+            let value = Text.StringBuilder()
+
+            _at = _at + 1
+
+            do
+                let c = _peek()
+
+                if c < 0 then
+                    throw _fail("the entity's value isn't closed")
+                fi
+
+                _at = _at + 1
+
+                if c == quote then
+                    return value.to_string()
+                elif c == 0x25 then
+                    throw _fail("'%' isn't allowed in an entity's value here")
+                elif c == 0x26 then
+                    if _take("#") then
+                        _append_point(value, _character())
+                    else
+                        value.append("&{_entity_name()};")
+                    fi
+                else
+                    value.append(char(c))
+                fi
+            od
+        si
+
+        _attributes_declaration() is
+            _expect_space()
+
+            let element = _name("an element's name")
+            let rules = if _rules.contains_key(element) then _rules[element] else LIST[_ATTRIBUTE_RULE]() fi
+
+            do
+                let has_space = _skip_space()
+
+                if _take(">") then
+                    break
+                elif !has_space then
+                    throw _fail("expected a space or '>'")
+                fi
+
+                let name = _name("an attribute's name")
+                _expect_space()
+
+                let is_text = _attribute_kind()
+                _expect_space()
+
+                let default_value: string? mut = null
+
+                if !_take("#REQUIRED") /\ !_take("#IMPLIED") then
+                    if _take("#FIXED") then
+                        _expect_space()
+                    fi
+
+                    default_value = _attribute_value(!is_text)
+                fi
+
+                if _counts /\ !(rules |> any(rule => rule.name =~ name)) then
+                    rules.add(_ATTRIBUTE_RULE(name, is_text, default_value))
+                fi
+            od
+
+            _rules[element] = rules
+        si
+
+        // Whether the attribute is plain text, whose spaces all count.
+        _attribute_kind() -> bool is
+            if _take("(") then
+                _choices(false)
+                return false
+            fi
+
+            let kind = _name("an attribute's type")
+
+            case kind
+            when "CDATA" then
+                return true
+            when "ID", "IDREF", "IDREFS", "ENTITY", "ENTITIES", "NMTOKEN", "NMTOKENS" then
+                return false
+            when "NOTATION" then
+                _expect_space()
+                _expect("(")
+                _choices(true)
+                return false
+            else
+                throw _fail("'{kind}' isn't an attribute's type")
+            esac
+        si
+
+        _choices(is_names: bool) is
+            do
+                _skip_space()
+
+                if is_names then
+                    _plain_name("a notation's name")
+                else
+                    _name_token("a value")
+                fi
+
+                _skip_space()
+
+                if _take(")") then
+                    return
+                fi
+
+                _expect("|")
+            od
+        si
+
+        _element_declaration() is
+            _expect_space()
+            _name("an element's name")
+            _expect_space()
+
+            if !_take("EMPTY") /\ !_take("ANY") then
+                _expect("(")
+                _skip_space()
+
+                if _take("#PCDATA") then
+                    _mixed()
+                else
+                    _children()
+                fi
+            fi
+
+            _skip_space()
+            _expect(">")
+        si
+
+        _mixed() is
+            let has_names mut = false
+
+            do
+                _skip_space()
+
+                if _take(")") then
+                    break
+                fi
+
+                _expect("|")
+                _skip_space()
+                _name("an element's name")
+                has_names = true
+            od
+
+            if !_take("*") /\ has_names then
+                throw _fail("expected '*'")
+            fi
+        si
+
+        // What an element may hold: groups in groups, each of which has one
+        // kind of separator throughout.
+        _children() is
+            let separators = STACK[int]()
+
+            separators.push(0)
+
+            do
+                _skip_space()
+
+                if _take("(") then
+                    separators.push(0)
+                    continue
+                fi
+
+                _name("an element's name")
+                _repeat()
+
+                do
+                    _skip_space()
+
+                    let c = _peek()
+
+                    if _take(")") then
+                        separators.pop()
+                        _repeat()
+
+                        if separators.count == 0 then
+                            return
+                        fi
+                    elif (c == 0x7C \/ c == 0x2C) /\ (separators.peek() == 0 \/ separators.peek() == c) then
+                        separators.pop()
+                        separators.push(c)
+                        _at = _at + 1
+                        break
+                    else
+                        throw _fail("expected ')' or one kind of separator")
+                    fi
+                od
+            od
+        si
+
+        _repeat() is
+            _take("?") \/ _take("*") \/ _take("+")
+        si
+
+        _notation_declaration() is
+            _expect_space()
+
+            let name = _plain_name("a notation's name")
+            _expect_space()
+
+            let (public_id, system_id) = _external_id(false)
+
+            _skip_space()
+            _expect(">")
+            _notations.add((name, public_id, system_id))
+        si
+    si
+si

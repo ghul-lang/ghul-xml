@@ -1,0 +1,23 @@
+sections: health, food
+Invisibility Cream: 12 left
+Levitation Salve: 18 left
+<inventory title="OmniCorp Store #45x10^3">
+  <section name="health">
+    <item upc="123456789" stock="12">
+      <name>Invisibility Cream</name>
+      <order quantity="50"/>
+      <price>14.50</price>
+    </item>
+    <item upc="445322344" stock="18">
+      <name>Levitation Salve</name>
+      <order quantity="50"/>
+      <price>23.99</price>
+    </item>
+  </section>
+  <section name="food">
+    <item upc="485672034" stock="653">
+      <name>Blork and Freen Instameal</name>
+      <price>4.95</price>
+    </item>
+  </section>
+</inventory>

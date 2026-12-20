@@ -1,0 +1,449 @@
+namespace Xml is
+    use default
+    use Ghul.Result
+
+    /// One of the things an element holds.
+    union Node is
+        /// An element inside this one.
+        ELEMENT(element: Element)
+
+        /// Text between two other nodes.
+        TEXT(text: string)
+
+        /// A comment, without its delimiters.
+        COMMENT(text: string)
+
+        /// A processing instruction, such as `<?target data?>`.
+        INSTRUCTION(target: string, data: string)
+    si
+
+    /// A whole document.
+    /// - root: the element that holds everything else
+    class Document(root: Element public) is
+        _before: LIST[Node]
+        _after: LIST[Node]
+
+        init(..) is
+            _before = LIST[Node]()
+            _after = LIST[Node]()
+        si
+
+        init(root: Element, before: LIST[Node], after: LIST[Node]) is
+            self.root = root
+            _before = before
+            _after = after
+        si
+
+        /// A document that holds the same, and shares nothing with this one.
+        copy() -> Document => Document(root.copy(), LIST[Node](_before), LIST[Node](_after))
+
+        /// The elements that an XPath path finds. A path that starts with a
+        /// name starts at the document, so its first step is the root.
+        /// - path: the path, such as `//item[@upc = '1234']/price`
+        select(path: string) -> Result[Element[], Error] => _SELECTION.run(path, root, true)
+
+        /// The document as XML, indented, without an XML declaration.
+        to_string() -> string is
+            let writer = _WRITER()
+
+            for node in _before do
+                writer.write_line(node)
+            od
+
+            writer.write(root)
+
+            for node in _after do
+                writer.new_line()
+                writer.write_node(node)
+            od
+
+            return writer.to_string()
+        si
+    si
+
+    /// An element, which can be changed in place.
+    class Element is
+        _name: Name
+        _parent: Element?
+        _attributes: LIST[Attribute]
+        _nodes: LIST[Node]
+
+        /// An element with no attributes that holds nothing.
+        /// - name: its name, without a prefix
+        init(name: string) is
+            init(name, "")
+        si
+
+        /// An element in a namespace.
+        /// - name: its name, with or without a prefix
+        /// - space: the namespace, or empty for none
+        init(name: string, space: string) is
+            init(_CHECK.name(name, space), LIST[Attribute](), LIST[Node]())
+        si
+
+        // Takes over what it is given, which is already checked, and whose
+        // elements aren't in any other.
+        init(name: Name, attributes: LIST[Attribute], nodes: LIST[Node]) is
+            _name = name
+            _attributes = attributes
+            _nodes = nodes
+
+            for node in nodes do
+                if let child: Node.ELEMENT = node then
+                    child.element._parent = self
+                fi
+            od
+        si
+
+        /// The name as it is written, with its prefix if it has one.
+        name: string => _name.written
+
+        /// The name's prefix, the rest of it, and the namespace it's in.
+        full_name: Name => _name
+
+        /// The element that holds this one, or null for one that isn't in
+        /// another.
+        parent: Element? => _parent
+
+        /// Everything the element holds, in order.
+        nodes: Node[] => _nodes
+
+        /// The elements directly in this one.
+        elements() -> Element[] => _elements(null)
+
+        /// The element's attributes, in the order they're written.
+        attributes: Attribute[] => _attributes
+    si
+
+    // What is in the element. Each list is made when it is asked for, so a
+    // program can change the tree as it goes through one.
+    partial Element is
+        /// The first element with this name directly in this one, or null.
+        element(name: string) -> Element? is
+            for node in _nodes do
+                if let child: Node.ELEMENT = node /\ child.element.name =~ name then
+                    return child.element
+                fi
+            od
+
+            return null
+        si
+
+        /// The elements with this name directly in this one.
+        elements(name: string) -> Element[] => _elements(name)
+
+        /// Every element in this one, at any depth, in document order.
+        descendants() -> Element[] => _descendants(null)
+
+        /// Every element with this name in this one, at any depth, in
+        /// document order.
+        descendants(name: string) -> Element[] => _descendants(name)
+
+        /// The elements that an XPath path finds, starting at this one.
+        /// - path: the path, such as `item/price`
+        select(path: string) -> Result[Element[], Error] => _SELECTION.run(path, self, false)
+
+        /// An attribute's value, or null if the element doesn't have it.
+        attribute(name: string) -> string? =>
+            (_attributes |> find(a => a.name.written =~ name))?.value
+
+        /// All the text in the element, at any depth. Assigning it replaces
+        /// everything that the element holds.
+        text: string public is
+            if _nodes.count == 1 then
+                if let only: Node.TEXT = _nodes[0] then
+                    return only.text
+                fi
+            fi
+
+            let result = Text.StringBuilder()
+            let walk = _WALK(self)
+
+            while let node = walk.next() do
+                if let text: Node.TEXT = node then
+                    result.append(text.text)
+                fi
+            od
+
+            return result.to_string()
+        si, = value is
+            clear()
+            add_text(value)
+        si
+
+        _elements(name: string?) -> Element[] is
+            let result = LIST[Element]()
+
+            for node in _nodes do
+                if let child: Node.ELEMENT = node /\ (!name? \/ child.element.name =~ name) then
+                    result.add(child.element)
+                fi
+            od
+
+            return result
+        si
+
+        _descendants(name: string?) -> Element[] is
+            let result = LIST[Element]()
+            let walk = _WALK(self)
+
+            while let node = walk.next() do
+                if let child: Node.ELEMENT = node /\ (!name? \/ child.element.name =~ name) then
+                    result.add(child.element)
+                fi
+            od
+
+            return result
+        si
+    si
+
+    // Changing the element.
+    partial Element is
+        /// Adds an element after everything in this one. One that is already
+        /// in an element moves.
+        add(element: Element) is
+            _adopt(element)
+            _nodes.add(Node.ELEMENT(element))
+        si
+
+        /// Adds an element straight after this one, in the same parent.
+        add_after(element: Element) is
+            let holder = _parent
+
+            if !holder? then
+                throw Ghul.InvalidOperationException("'{name}' isn't in an element")
+            elif element == self then
+                return
+            fi
+
+            holder._adopt(element)
+            holder._nodes.insert(holder._index_of(self) + 1, Node.ELEMENT(element))
+        si
+
+        /// Adds text after everything in the element.
+        add_text(text: string) is
+            _CHECK.text(text)
+
+            if text.length > 0 then
+                _nodes.add(Node.TEXT(text))
+            fi
+        si
+
+        /// Adds a comment after everything in the element.
+        add_comment(text: string) is
+            _CHECK.text(text)
+
+            if text.index_of("--") >= 0 \/ text.ends_with("-") then
+                throw Ghul.ArgumentException("a comment can't have '--' in it or '-' at its end")
+            fi
+
+            _nodes.add(Node.COMMENT(text))
+        si
+
+        /// Takes the element out of the one that holds it.
+        remove() is
+            if let holder = _parent then
+                holder._nodes.remove_at(holder._index_of(self))
+                _parent = null
+            fi
+        si
+
+        /// Takes everything out of the element. Its attributes stay.
+        clear() is
+            for child in _elements(null) do
+                child._parent = null
+            od
+
+            _nodes.clear()
+        si
+
+        /// Gives an attribute a value, and adds the attribute if the element
+        /// doesn't have it. A prefix has to be one that the element, or one
+        /// around it, declares.
+        set_attribute(name: string, value: string) is
+            _CHECK.text(value)
+
+            let added =
+                Attribute(
+                    if name.index_of(':') > 0 then _CHECK.name(name, _space_of(name)) else _CHECK.attribute_name(name) fi,
+                    value)
+
+            for i in 0.._attributes.count do
+                if _attributes[i].name.written =~ name then
+                    _attributes[i] = added
+                    return
+                fi
+            od
+
+            _attributes.add(added)
+        si
+
+        /// Takes an attribute away. Returns false if the element doesn't
+        /// have it.
+        remove_attribute(name: string) -> bool is
+            for i in 0.._attributes.count do
+                if _attributes[i].name.written =~ name then
+                    _attributes.remove_at(i)
+                    return true
+                fi
+            od
+
+            return false
+        si
+
+        /// An element that holds the same, isn't in any other, and shares
+        /// nothing with this one.
+        copy() -> Element is
+            let result = Element(_name, LIST[Attribute](_attributes), LIST[Node]())
+            let waiting = STACK[(from_element: Element, to: Element)]()
+
+            waiting.push((self, result))
+
+            while waiting.count > 0 do
+                let (from_element, to) = waiting.pop()
+
+                for node in from_element._nodes do
+                    if let child: Node.ELEMENT = node then
+                        let copied = Element(child.element._name, LIST[Attribute](child.element._attributes), LIST[Node]())
+
+                        copied._parent = to
+                        to._nodes.add(Node.ELEMENT(copied))
+                        waiting.push((child.element, copied))
+                    else
+                        to._nodes.add(node)
+                    fi
+                od
+            od
+
+            return result
+        si
+
+        /// The element as XML, indented.
+        to_string() -> string is
+            let writer = _WRITER()
+            writer.write(self)
+            return writer.to_string()
+        si
+
+        _adopt(element: Element) is
+            let outer: Element? mut = self
+
+            while let holder = outer do
+                if holder == element then
+                    throw Ghul.InvalidOperationException("'{element.name}' can't go inside itself")
+                fi
+
+                outer = holder._parent
+            od
+
+            element.remove()
+            element._parent = self
+        si
+
+        _index_of(element: Element) -> int is
+            for i in 0.._nodes.count do
+                if let child: Node.ELEMENT = _nodes[i] /\ child.element == element then
+                    return i
+                fi
+            od
+
+            return -1
+        si
+
+        // The namespace that a name's prefix means here.
+        _space_of(name: string) -> string is
+            let prefix = name.substring(0, name.index_of(':'))
+
+            if prefix =~ "xml" then
+                return Reader._XML_SPACE
+            elif prefix =~ "xmlns" then
+                return Reader._XMLNS_SPACE
+            fi
+
+            let outer: Element? mut = self
+
+            while let holder = outer do
+                if holder._name.prefix =~ prefix then
+                    return holder._name.space
+                elif let space = holder.attribute("xmlns:{prefix}") then
+                    return space
+                fi
+
+                outer = holder._parent
+            od
+
+            throw Ghul.ArgumentException("prefix '{prefix}' isn't declared")
+        si
+    si
+
+    // Goes through everything in an element, at any depth, in document
+    // order. It keeps its own place, as a document can be nested more deeply
+    // than calls can.
+    class _WALK is
+        _places: STACK[(nodes: Node[], next: int)]
+
+        init(element: Element) is
+            _places = STACK[(nodes: Node[], next: int)]()
+            _places.push((element.nodes, 0))
+        si
+
+        depth: int => _places.count
+
+        next() -> Node? is
+            while _places.count > 0 do
+                let (nodes, next) = _places.pop()
+
+                if next < nodes.count then
+                    let node = nodes[next]
+
+                    _places.push((nodes, next + 1))
+
+                    if let child: Node.ELEMENT = node then
+                        _places.push((child.element.nodes, 0))
+                    fi
+
+                    return node
+                fi
+            od
+
+            return null
+        si
+    si
+
+    // Refuses what couldn't be written and read back.
+    class _CHECK is
+        text(value: string) static is
+            let cleaner = _CLEANER()
+            cleaner.clean(value, true)
+
+            if let reason = cleaner.failure then
+                throw Ghul.ArgumentException(reason)
+            fi
+        si
+
+        attribute_name(written: string) -> Name static =>
+            if written =~ "xmlns" then
+                Name(written, "", written, Reader._XMLNS_SPACE)
+            else
+                name(written, "")
+            fi
+
+        name(written: string, space: string) -> Name static is
+            let colon = written.index_of(':')
+            let prefix = if colon < 0 then "" else written.substring(0, colon) fi
+            let local = written.substring(colon + 1)
+
+            if !_is_name(local) \/ (colon >= 0 /\ !_is_name(prefix)) then
+                throw Ghul.ArgumentException("'{written}' isn't a name")
+            elif prefix.length > 0 /\ space.length == 0 then
+                throw Ghul.ArgumentException("'{written}' has a prefix, so it needs a namespace")
+            fi
+
+            return Name(written, prefix, local, space)
+        si
+
+        _is_name(part: string) -> bool static =>
+            part.length > 0 /\ _CHARACTERS.is_name_start(int(part[0])) /\
+            part |> all(c => c != ':' /\ _CHARACTERS.is_name(int(c)))
+    si
+si
