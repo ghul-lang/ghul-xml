@@ -1,0 +1,158 @@
+use default
+use Xml
+
+@test()
+attributes_text_and_elements_are_read() is
+    let root = root_of("<a x='1' y=\"two\"><b>hello</b><c/></a>")
+
+    assert root.name =~ "a"
+    assert root.attribute("x")! =~ "1" /\ root.attribute("y")! =~ "two"
+    assert !root.attribute("z")?
+    assert root.element("b")!.text =~ "hello"
+    assert root.element("c")!.nodes.count == 0
+    assert !root.element("d")?
+si
+
+@test()
+references_and_cdata_become_text() is
+    let root = root_of("<a x='&lt;&#65;&#x1F600;'>&amp;<![CDATA[<b>&lt;]]>&gt;</a>")
+
+    assert root.attribute("x")! =~ "<A\uD83D\uDE00"
+    assert root.text =~ "&<b>&lt;>"
+    assert root.nodes.count == 1
+si
+
+@test()
+an_entity_the_document_declares_is_replaced() is
+    let root = root_of("<!DOCTYPE a [<!ENTITY who '<b>you</b>'><!ATTLIST a k CDATA 'default'>]><a>to &who;</a>")
+
+    assert root.text =~ "to you"
+    assert root.element("b")!.text =~ "you"
+    assert root.attribute("k")! =~ "default"
+si
+
+@test()
+an_entity_in_another_file_is_an_error() is
+    assert syntax_error("<!DOCTYPE a [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><a>&e;</a>").message.contains("'e'")
+    syntax_error("<!DOCTYPE a [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><a k='&e;'/>")
+si
+
+@test()
+line_ends_become_one_character() is
+    assert root_of("<a>1\r\n2\r3\n4</a>").text =~ "1\n2\n3\n4"
+    assert root_of("<a k='1\r\n2\t3'/>").attribute("k")! =~ "1 2 3"
+si
+
+@test()
+space_between_elements_is_dropped_and_other_space_is_kept() is
+    assert root_of("<a>\n  <b/>\n  <c/>\n</a>").nodes.count == 2
+    assert root_of("<a>  </a>").text =~ "  "
+    assert root_of("<a>one <b>two</b> <b>three</b></a>").text =~ "one two three"
+    assert root_of("<a xml:space='preserve'> <b/> </a>").nodes.count == 3
+    assert root_of("<a xml:space='preserve'><b> <c/></b></a>").element("b")!.nodes.count == 2
+    assert root_of("<a xml:space='preserve'><b xml:space='default'> <c/></b></a>").element("b")!.nodes.count == 1
+si
+
+@test()
+names_have_their_namespaces() is
+    let root = root_of("<a xmlns='urn:d' xmlns:p='urn:p'><p:b p:k='1' k='2'/></a>")
+    let b = root.element("p:b")!
+
+    assert root.full_name.space =~ "urn:d"
+    assert b.full_name.space =~ "urn:p" /\ b.full_name.local =~ "b" /\ b.full_name.prefix =~ "p"
+    assert b.attribute("p:k")! =~ "1" /\ b.attribute("k")! =~ "2"
+    assert b.attributes[1].name.space =~ ""
+    syntax_error("<p:a/>")
+si
+
+@test()
+an_error_says_where_it_is() is
+    let error = syntax_error("<a>\n  <b>\n</a>")
+
+    assert error.line == 3
+    assert error.column == 5
+    assert error.message.contains("</b>")
+si
+
+@test()
+text_that_isnt_a_document_is_an_error() is
+    for text in ["", " ", "a", "<a>", "<a/><b/>", "<a b/>", "<a b=1/>", "<a b='1' b='2'/>", "<a>&b;</a>", "<a>]]></a>", "<a><!-- -- --></a>", "<a>\u0001</a>", " <?xml version='1.0'?><a/>"] do
+        syntax_error(text)
+    od
+si
+
+@test()
+a_stream_is_read_in_the_encoding_it_declares() is
+    let text = "<a>h\u00E9llo \u20AC</a>"
+    let latin = utf8("<?xml version='1.0' encoding='ISO-8859-1'?><a>") ++ [0xE9ub] ++ utf8("</a>")
+    let utf16 = [0xFFub, 0xFEub] ++ (text |> flat_map(c => [ubyte(int(c) & 255), ubyte(int(c) >> 8)]))
+
+    assert parse(stream_of(utf8(text)))!.root.text =~ "h\u00E9llo \u20AC"
+    assert parse(stream_of(latin |> list()))!.root.text =~ "\u00E9"
+    assert parse(stream_of(utf16 |> list()))!.root.text =~ "h\u00E9llo \u20AC"
+    failure(parse(stream_of([0x3Cub, 0x61ub, 0x3Eub, 0xFFub])))
+    failure(parse(stream_of(utf8("<?xml version='1.0' encoding='KOI8-R'?><a/>"))))
+si
+
+@test()
+a_file_that_isnt_there_is_an_error() is
+    let error = failure(parse_file("no-such-file.xml"))
+
+    assert isa Error.CANNOT_READ(error)
+
+    if let reading: Error.CANNOT_READ = error then
+        assert isa IO.Error.NOT_FOUND(reading.cause)
+    fi
+si
+
+@test()
+entities_that_expand_without_end_are_refused() is
+    let each_ten = 1::9 |> map(i => "<!ENTITY l{i} \"{copies("&l{i - 1};", 10)}\">") |> string()
+
+    syntax_error("<!DOCTYPE a [<!ENTITY l0 'lol'>{each_ten}]><a>&l9;</a>")
+    syntax_error("<!DOCTYPE a [<!ENTITY l0 'lol'>{each_ten}]><a k='&l9;'/>")
+    syntax_error("<!DOCTYPE a [<!ENTITY l0 ''>{each_ten}]><a>&l9;</a>")
+    syntax_error("<!DOCTYPE a [<!ENTITY l '&m;'><!ENTITY m '&l;'>]><a>&l;</a>")
+si
+
+@test()
+a_large_document_is_read_an_element_at_a_time() is
+    let text = "<r>{0..1000 |> map(i => "<p id='{i}'><q>{i}</q></p>") |> string()}<p>last<p>inner</p></p></r>"
+    let found = elements(stream_of(utf8(text)), "p") |> LIST()
+
+    assert found.count == 1001
+    assert found[7].attribute("id")! =~ "7" /\ found[7].element("q")!.text =~ "7"
+    assert !found[7].parent?
+    assert found[1000].text =~ "lastinner"
+si
+
+@test()
+elements_come_before_an_error_later_in_the_document() is
+    let found = elements(stream_of(utf8("<r><p>1</p><p>2</p><broken></r>")), "p").iterator
+
+    assert (found |> next())!.text =~ "1"
+    assert (found |> next())!.text =~ "2"
+    assert throws(() is found |> next() si)
+    assert throws(() is elements_in_file("no-such-file.xml", "p") |> count() si)
+si
+
+@test()
+a_reader_gives_every_part_of_a_document() is
+    let reader = Reader("<?xml version='1.0' encoding='UTF-8'?><!DOCTYPE a [<!ENTITY e SYSTEM 'e.xml'>]><?go now?><a><!--c-->&e;<b/></a>")
+    let seen = LIST[string]()
+
+    while let event = reader.next() do
+        seen.add(
+            case event
+            when start: Event.START then "<{start.name}"
+            when finish: Event.END then ">{finish.name}"
+            when text: Event.TEXT then text.text
+            when comment: Event.COMMENT then "!{comment.text}"
+            when instruction: Event.INSTRUCTION then "?{instruction.target} {instruction.data}"
+            when skipped: Event.SKIPPED then "&{skipped.entity}"
+            esac)
+    od
+
+    assert seen |> join(" ") =~ "?go now <a !c &e <b >b >a"
+    assert reader.doctype! =~ "a" /\ reader.encoding! =~ "UTF-8"
+si

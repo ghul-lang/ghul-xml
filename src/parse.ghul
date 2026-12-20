@@ -1,0 +1,149 @@
+namespace Xml is
+    use default
+    use Ghul.Result
+
+    /// Reads a document from text.
+    parse(text: string) -> Result[Document, Error] => _parse(Reader(text), null)
+
+    /// Reads a document from a stream, whose encoding the document says.
+    parse(stream: IO.Stream) -> Result[Document, Error] => _parse(Reader(stream), null)
+
+    /// Reads a document from a file.
+    parse_file(path: string) -> Result[Document, Error] is
+        let use stream = _open(path)!
+
+        return _parse(Reader(stream), path)
+    si
+
+    /// The elements with this name in a document, one at a time, for a
+    /// document that's too big to hold. One inside another is only in the
+    /// one around it. If the document can't be read to its end, reading the
+    /// elements throws a `Ghul.ErrorException` that has an `Error`.
+    elements(stream: IO.Stream, name: string) -> Element{} is
+        let reader = Reader(stream)
+
+        while let element = _next_element(reader, name) do
+            yield element
+        od
+    si
+
+    /// As `elements`, from a file.
+    elements_in_file(path: string, name: string) -> Element{} is
+        let use stream = _open(path)!
+
+        yield in elements(stream, name)
+    si
+
+    _open(path: string) -> Result[IO.Stream, Error] is
+        try
+            return Result.OK(IO.File.open_read(path))
+        catch e: Ghul.Exception
+            return Result.ERROR(_read_error(path, e))
+        yrt
+    si
+
+    _next_element(reader: Reader, name: string) -> Element? is
+        try
+            while let event = reader.next() do
+                if let start: Event.START = event /\ start.name.written =~ name then
+                    return _build(reader, start)
+                fi
+            od
+
+            return null
+        catch e: ParseException
+            throw Ghul.ErrorException(Error.SYNTAX(e.reason, e.line, e.column))
+        catch e: _Broken
+            throw Ghul.ErrorException(_read_error(null, e.cause))
+        yrt
+    si
+
+    _parse(reader: Reader, path: string?) -> Result[Document, Error] is
+        let before = LIST[Node](), after = LIST[Node]()
+        let root: Element? mut = null
+
+        try
+            while let event = reader.next() do
+                case event
+                when start: Event.START then
+                    root = _build(reader, start)
+                when comment: Event.COMMENT then
+                    (if root? then after else before fi).add(Node.COMMENT(comment.text))
+                when instruction: Event.INSTRUCTION then
+                    (if root? then after else before fi).add(Node.INSTRUCTION(instruction.target, instruction.data))
+                else
+                esac
+            od
+        catch e: ParseException
+            return Result.ERROR(Error.SYNTAX(e.reason, e.line, e.column))
+        catch e: _Broken
+            return Result.ERROR(_read_error(path, e.cause))
+        yrt
+
+        return Result.OK(Document(root!, before, after))
+    si
+
+    // The element that has just started, and everything in it.
+    _build(reader: Reader, start: Event.START) -> Element is
+        let open = STACK[(start: Event.START, nodes: LIST[Node], keeps_space: bool)]()
+
+        open.push((start, LIST[Node](), _keeps_space(start, false)))
+
+        do
+            let (current, nodes, keeps_space) = open.peek()
+
+            case reader.next()!
+            when child: Event.START then
+                open.push((child, LIST[Node](), _keeps_space(child, keeps_space)))
+            when finish: Event.END then
+                let element =
+                    Element(current.name, LIST[Attribute](current.attributes), if keeps_space then nodes else _without_layout(nodes) fi)
+
+                open.pop()
+
+                if open.count == 0 then
+                    return element
+                fi
+
+                open.peek().nodes.add(Node.ELEMENT(element))
+            when text: Event.TEXT then
+                nodes.add(Node.TEXT(text.text))
+            when comment: Event.COMMENT then
+                nodes.add(Node.COMMENT(comment.text))
+            when instruction: Event.INSTRUCTION then
+                nodes.add(Node.INSTRUCTION(instruction.target, instruction.data))
+            when skipped: Event.SKIPPED then
+                throw reader.failure("the text of entity '{skipped.entity}' isn't in the document")
+            esac
+        od
+    si
+
+    // Without the line breaks and indentation between elements. Space in an
+    // element that has text too, or holds nothing else, is kept.
+    _without_layout(nodes: LIST[Node]) -> LIST[Node] is
+        let has_element mut = false, has_space mut = false
+
+        for node in nodes do
+            case node
+            when child: Node.ELEMENT then
+                has_element = true
+            when text: Node.TEXT then
+                if !(text.text |> all(c => _CHARACTERS.is_space(int(c)))) then
+                    return nodes
+                fi
+
+                has_space = true
+            else
+            esac
+        od
+
+        return if has_element /\ has_space then nodes |> filter(node => !isa Node.TEXT(node)) |> LIST() else nodes fi
+    si
+
+    _keeps_space(start: Event.START, outer: bool) -> bool =>
+        case (start.attributes |> find(a => a.name.written =~ "xml:space"))?.value ?? ""
+        when "preserve" then true
+        when "default" then false
+        else outer
+        esac
+si

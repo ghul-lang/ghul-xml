@@ -1,0 +1,22 @@
+// Reads an inventory, reports what is running out, orders more of it and
+// writes the result.
+
+use default
+use Xml
+
+let inventory = parse_file("inventory.xml")!
+
+write_line("sections: {inventory.root.elements("section") |> map(s => s.attribute("name")!) |> join(", ")}")
+
+for item in inventory.select("//item[@stock < 20]")! do
+    let name = item.element("name")!
+
+    write_line("{name.text}: {item.attribute("stock")} left")
+
+    let order = Element("order")
+
+    order.set_attribute("quantity", "50")
+    name.add_after(order)
+od
+
+write_line("{inventory}")

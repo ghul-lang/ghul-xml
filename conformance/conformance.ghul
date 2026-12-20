@@ -1,0 +1,205 @@
+use default
+use Xml
+
+// Runs the W3C XML conformance suite through the reader, and then writes and
+// reads back every document in it that can be read.
+//   conformance <xmlconf directory> <how many bytes to read at a time>
+
+class CASE(
+    id: string public, kind: string public, needs: string public, uses_namespaces: bool public,
+    recommendation: string public, editions: string public, path: string public, output: string public
+);
+
+class OUTCOME(failure: string? public, text: string public, skipped: int public);
+
+value_of(attributes: Attribute[], name: string) -> string =>
+    (attributes |> find(a => a.name.written =~ name))?.value ?? ""
+
+cases(root: string, catalog: string) -> CASE{} is
+    // Some of the catalogs are only part of a document.
+    let text = IO.File.read_all_text("{root}/{catalog}")
+    let body = if text.starts_with("<?xml") then text.substring(text.index_of("?>") + 2) else text fi
+    let reader = Reader("<all>{if body.index_of("<!DOCTYPE") >= 0 then body.substring(body.index_of("<TESTCASES")) else body fi}</all>")
+    let folder = catalog.substring(0, catalog.last_index_of('/') + 1)
+
+    while let event = reader.next() do
+        if let start: Event.START = event /\ start.name.written =~ "TEST" then
+            let a = start.attributes
+            let output = value_of(a, "OUTPUT")
+
+            yield CASE(
+                value_of(a, "ID"), value_of(a, "TYPE"), value_of(a, "ENTITIES"), value_of(a, "NAMESPACE") !~ "no",
+                if value_of(a, "VERSION") =~ "1.1" then "XML1.1" else value_of(a, "RECOMMENDATION") fi, value_of(a, "EDITION"), "{root}/{folder}{value_of(a, "URI")}",
+                if output.length > 0 then "{root}/{folder}{output}" else "" fi)
+        fi
+    od
+si
+
+escaped(text: string) -> string =>
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+        .replace("\t", "&#9;").replace("\n", "&#10;").replace("\r", "&#13;")
+
+// The suite's own canonical form, which it gives as the expected output.
+run(path: string, piece_size: int, uses_namespaces: bool) -> OUTCOME is
+    let out = Text.StringBuilder()
+    let skipped mut = 0
+
+    try
+        let use file = IO.File.open_read(path)
+        let reader = Reader(_BYTE_SOURCE(file, piece_size), uses_namespaces)
+        let has_notations mut = false
+
+        while let event = reader.next() do
+            if reader.notations.count > 0 /\ !has_notations then
+                has_notations = true
+                out.append("<!DOCTYPE {reader.doctype} [\n")
+
+                for (name, public_id, system_id) in reader.notations |> sort((a, b) => string.compare_ordinal(a.name, b.name)) do
+                    let public_part = if public_id? then " PUBLIC '{public_id}'" else " SYSTEM" fi
+                    let system_part = if system_id? then " '{system_id}'" else "" fi
+                    out.append("<!NOTATION {name}{public_part}{system_part}>\n")
+                od
+
+                out.append("]>\n")
+            fi
+
+            case event
+            when start: Event.START then
+                out.append("<{start.name}")
+
+                for a in start.attributes |> sort((a, b) => string.compare_ordinal(a.name.written, b.name.written)) do
+                    out.append(" {a.name}=\"{escaped(a.value)}\"")
+                od
+
+                out.append(">")
+            when finish: Event.END then
+                out.append("</{finish.name}>")
+            when text: Event.TEXT then
+                out.append(escaped(text.text))
+            when comment: Event.COMMENT then
+            when instruction: Event.INSTRUCTION then
+                out.append("<?{instruction.target} {instruction.data}?>")
+            when skip: Event.SKIPPED then
+                skipped = skipped + 1
+            esac
+        od
+    catch e: ParseException
+        return OUTCOME(e.message, "", skipped)
+    yrt
+
+    return OUTCOME(null, out.to_string(), skipped)
+si
+
+// Parses every document in the suite that this can, writes it, and parses
+// what was written.
+round_trip(root: string) is
+    let total mut = 0, same mut = 0, refused mut = 0
+
+    for path in IO.Directory.get_files(root, "*.xml", IO.SearchOption.ALL_DIRECTORIES) |> sort((a, b) => string.compare_ordinal(a, b)) do
+        let result = parse_file(path)
+
+        if !result? then
+            refused = refused + 1
+            continue
+        fi
+
+        let document = result!
+        let written = document.to_string()
+        let copied = document.copy().to_string()
+        let again = parse(written)
+
+        total = total + 1
+
+        if !again? then
+            write_line("NOT READ BACK {path}: {$(again)}")
+        elif again!.to_string() !~ written then
+            write_line("CHANGED {path}")
+        elif canonical(again!.root) !~ canonical(document.root) then
+            write_line("DIFFERENT {path}")
+        elif copied !~ written then
+            write_line("COPY {path}")
+        else
+            same = same + 1
+        fi
+    od
+
+    write_line("{total} written and read back, {same} the same, {refused} not read")
+si
+
+// Every name with its namespace, every value and every text, with no layout.
+canonical(root: Element) -> string is
+    let result = Text.StringBuilder()
+
+    for element in [root] ++ root.descendants() do
+        result.append("<{{{element.full_name.space}}}{element.full_name.local} up={element.parent?.name}")
+
+        for a in element.attributes |> filter(a => !a.name.written.starts_with("xmlns")) do
+            result.append(" {{{a.name.space}}}{a.name.local}={Ghul.inspect(a.value)}")
+        od
+
+        result.append(">")
+
+        for node in element.nodes do
+            case node
+            when text: Node.TEXT then result.append("[{text.text}]")
+            when child: Node.ELEMENT then result.append("({child.element.name})")
+            when comment: Node.COMMENT then result.append("!{comment.text}!")
+            when instruction: Node.INSTRUCTION then result.append("?{instruction.target} {instruction.data}?")
+            esac
+        od
+    od
+
+    result.to_string()
+si
+
+// What this library doesn't set out to read: XML 1.1, and the documents that
+// only the first four editions of XML 1.0 refuse.
+is_out_of_scope(c: CASE) -> bool =>
+    c.recommendation =~ "XML1.1" \/ c.recommendation =~ "NS1.1" \/
+    (c.editions.length > 0 /\ c.editions.index_of('5') < 0)
+
+catalogs: string[] =>
+    ["xmltest/xmltest.xml", "sun/sun-valid.xml", "sun/sun-invalid.xml", "sun/sun-not-wf.xml", "sun/sun-error.xml",
+     "oasis/oasis.xml", "ibm/ibm_oasis_valid.xml", "ibm/ibm_oasis_invalid.xml", "ibm/ibm_oasis_not-wf.xml",
+     "japanese/japanese.xml", "eduni/errata-2e/errata2e.xml", "eduni/errata-3e/errata3e.xml",
+     "eduni/errata-4e/errata4e.xml", "eduni/misc/ht-bh.xml", "eduni/namespaces/1.0/rmt-ns10.xml",
+     "eduni/namespaces/errata-1e/errata1e.xml"]
+
+conformance(root: string, piece_size: int) is
+    let totals = MAP[string, (passed: int, failed: int)]()
+    let compared mut = 0, different mut = 0
+
+    for c in catalogs |> flat_map(catalog => cases(root, catalog)) |> filter(c => !is_out_of_scope(c)) do
+        let outcome = run(c.path, piece_size, c.uses_namespaces)
+        let passes = c.kind =~ "error" \/ outcome.failure? == (c.kind =~ "not-wf")
+        let needs_files = c.needs !~ "none" /\ c.needs.length > 0
+        let key = "{if c.recommendation.starts_with("NS") then "namespaces" else "XML 1.0" fi}: {c.kind}{if needs_files then " needing other files" else "" fi}"
+        let total = if totals.contains_key(key) then totals[key] else (passed = 0, failed = 0) fi
+
+        totals[key] = if passes then (total.passed + 1, total.failed) else (total.passed, total.failed + 1) fi
+
+        if !passes then
+            write_line("FAIL [{key}] {c.id}: {outcome.failure ?? "accepted"}")
+        fi
+
+        if !outcome.failure? /\ c.output.length > 0 /\ outcome.skipped == 0 /\ !needs_files then
+            compared = compared + 1
+
+            if IO.File.read_all_text(c.output).replace("\r\n", "\n") !~ outcome.text then
+                different = different + 1
+                write_line("DIFF [{key}] {c.id}")
+            fi
+        fi
+    od
+
+    for key in totals.keys |> sort((a, b) => string.compare_ordinal(a, b)) do
+        write_line("{key}: {totals[key].passed} passed, {totals[key].failed} failed")
+    od
+
+    write_line("canonical output: {compared} compared, {different} different")
+si
+
+entry(args: string[]) is
+    conformance(args[0], int.parse(args[1]))
+    round_trip(args[0])
+si

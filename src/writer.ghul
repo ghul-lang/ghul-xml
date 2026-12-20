@@ -1,0 +1,212 @@
+namespace Xml is
+    use default
+
+    // Writes a tree as indented XML. An element that has text in it is
+    // written as it stands, all on one line, since space would change it.
+    class _WRITER is
+        _out: Text.StringBuilder
+        _spaces: MAP[string, string]
+
+        init() is
+            _out = Text.StringBuilder()
+            _spaces = MAP[string, string]()
+            _spaces["xml"] = Reader._XML_SPACE
+        si
+
+        to_string() -> string => _out.to_string()
+
+        new_line() is
+            _out.append('\n')
+        si
+
+        write_line(node: Node) is
+            write_node(node)
+            new_line()
+        si
+
+        write(element: Element) is
+            let open = STACK[_WRITING]()
+
+            _start(element, 0, true, open)
+
+            while open.count > 0 do
+                let current = open.peek()
+
+                if current.next == current.nodes.count then
+                    open.pop()
+
+                    if current.is_indented then
+                        _indent(open.count)
+                    fi
+
+                    _out.append("</").append(current.name).append('>')
+                    _restore(current.replaced)
+                    continue
+                fi
+
+                let node = current.nodes[current.next]
+                current.next = current.next + 1
+
+                if current.is_indented then
+                    _indent(open.count)
+                fi
+
+                if let child: Node.ELEMENT = node then
+                    _start(child.element, open.count, current.is_indented, open)
+                else
+                    write_node(node)
+                fi
+            od
+        si
+
+        write_node(node: Node) is
+            case node
+            when element: Node.ELEMENT then
+                write(element.element)
+            when text: Node.TEXT then
+                _escape(text.text, false)
+            when comment: Node.COMMENT then
+                _out.append("<!--").append(comment.text).append("-->")
+            when instruction: Node.INSTRUCTION then
+                _out.append("<?").append(instruction.target)
+
+                if instruction.data.length > 0 then
+                    _out.append(' ').append(instruction.data)
+                fi
+
+                _out.append("?>")
+            esac
+        si
+
+        // No deeper than this, or a document of nothing but nesting would
+        // be written as mostly spaces: the square of its size.
+        _MOST_INDENT: int static => 64
+
+        _indent(depth: int) is
+            _out.append('\n').append(' ', min(depth * 2, _MOST_INDENT))
+        si
+
+        // Writes a start tag, and leaves the element open if it holds
+        // anything.
+        _start(element: Element, depth: int, can_indent: bool, open: STACK[_WRITING]) is
+            let replaced = LIST[(prefix: string, space: string?)]()
+
+            _out.append('<').append(element.name)
+
+            // The declarations that are there, and then any that a name
+            // needs and that its old place in a tree gave it.
+            for a in element.attributes do
+                if a.name.space =~ Reader._XMLNS_SPACE then
+                    _declare(if a.name.prefix.length == 0 then "" else a.name.local fi, a.value, replaced)
+                fi
+            od
+
+            _need(element.full_name, true, replaced)
+
+            for a in element.attributes do
+                _need(a.name, false, replaced)
+            od
+
+            for (prefix, _) in replaced do
+                _attribute(if prefix.length == 0 then "xmlns" else "xmlns:{prefix}" fi, _spaces[prefix])
+            od
+
+            for a in element.attributes do
+                if a.name.space !~ Reader._XMLNS_SPACE then
+                    _attribute(a.name.written, a.value)
+                fi
+            od
+
+            if element.nodes.count == 0 then
+                _out.append("/>")
+                _restore(replaced)
+                return
+            fi
+
+            _out.append('>')
+
+            let is_indented =
+                can_indent /\
+                element.attribute("xml:space") !~ "preserve" /\
+                element.nodes |> any(node => isa Node.ELEMENT(node)) /\
+                !(element.nodes |> any(node => isa Node.TEXT(node)))
+
+            open.push(_WRITING(element.name, element.nodes, is_indented, replaced))
+        si
+
+        _attribute(name: string, value: string) is
+            _out.append(' ').append(name).append("=\"")
+            _escape(value, true)
+            _out.append('"')
+        si
+
+        _need(name: Name, is_element: bool, replaced: LIST[(prefix: string, space: string?)]) is
+            if (is_element \/ name.prefix.length > 0) /\ name.prefix !~ "xml" /\ name.space !~ Reader._XMLNS_SPACE then
+                let now = if _spaces.contains_key(name.prefix) then _spaces[name.prefix] else "" fi
+
+                if now !~ name.space then
+                    _declare(name.prefix, name.space, replaced)
+                fi
+            fi
+        si
+
+        _declare(prefix: string, space: string, replaced: LIST[(prefix: string, space: string?)]) is
+            if prefix =~ "xml" then
+                return
+            fi
+
+            if !(replaced |> any((p, _) => p =~ prefix)) then
+                replaced.add((prefix, if _spaces.contains_key(prefix) then _spaces[prefix] else null fi))
+            fi
+
+            _spaces[prefix] = space
+        si
+
+        _restore(replaced: LIST[(prefix: string, space: string?)]) is
+            for (prefix, space) in replaced do
+                if space? then
+                    _spaces[prefix] = space
+                else
+                    _spaces.remove(prefix)
+                fi
+            od
+        si
+
+        // A line end is written as a reference wherever reading it back
+        // would turn it into something else.
+        _escape(text: string, is_value: bool) is
+            let start mut = 0
+
+            for i in 0..text.length do
+                let written =
+                    case text[i]
+                    when '&' then "&amp;"
+                    when '<' then "&lt;"
+                    when '>' then "&gt;"
+                    when '\r' then "&#13;"
+                    when '"' then if is_value then "&quot;" else null fi
+                    when '\n' then if is_value then "&#10;" else null fi
+                    when '\t' then if is_value then "&#9;" else null fi
+                    else null
+                    esac
+
+                if written? then
+                    _out.append(text, start, i - start).append(written)
+                    start = i + 1
+                fi
+            od
+
+            _out.append(text, start, text.length - start)
+        si
+    si
+
+    // An element whose end tag is still to be written.
+    class _WRITING(
+        name: string public,
+        nodes: Node[] public,
+        is_indented: bool public,
+        replaced: LIST[(prefix: string, space: string?)] public
+    ) is
+        next: int public
+    si
+si

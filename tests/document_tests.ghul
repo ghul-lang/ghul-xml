@@ -1,0 +1,140 @@
+use default
+use Xml
+
+@test()
+a_document_is_written_indented() is
+    let text = "<!--first-->\n<a k=\"1\">\n  <b>text</b>\n  <c>\n    <d/>\n  </c>\n</a>\n<?go now?>"
+
+    assert $(parse(text)!) =~ text
+    assert $(parse("<!--first--><a k='1'><b>text</b><c><d></d></c></a><?go now?>")!) =~ text
+si
+
+@test()
+an_element_with_text_is_written_as_it_stands() is
+    assert $(root_of("<a>one <b><c/><d/></b> two</a>")) =~ "<a>one <b><c/><d/></b> two</a>"
+    assert $(root_of("<a xml:space='preserve'><b/></a>")) =~ "<a xml:space=\"preserve\"><b/></a>"
+si
+
+@test()
+what_is_written_reads_back_the_same() is
+    let value = "a\n\t\r \"'<&>]]>\u20AC\uD83D\uDE00"
+    let root = Element("a")
+
+    root.set_attribute("k", value)
+    root.text = value
+
+    let again = root_of($(root))
+
+    assert again.attribute("k")! =~ value
+    assert again.text =~ value
+si
+
+@test()
+namespaces_are_declared_where_an_element_moves_to() is
+    let root = root_of("<a xmlns:p='urn:p' xmlns='urn:d'><p:b p:k='1'><c/></p:b></a>")
+    let b = root.element("p:b")!
+    let other = Element("other")
+
+    other.add(b)
+
+    let again = root_of($(other)).element("p:b")!
+
+    assert again.full_name.space =~ "urn:p"
+    assert again.attributes |> any(a => a.name.written =~ "p:k" /\ a.name.space =~ "urn:p")
+    assert again.element("c")!.full_name.space =~ "urn:d"
+    assert root.nodes.count == 0
+si
+
+@test()
+an_element_changes_in_place() is
+    let root = root_of("<list><item n='1'/><item n='2'/><item n='3'/></list>")
+
+    for item in root.elements("item") do
+        if item.attribute("n")! =~ "2" then
+            item.remove()
+        else
+            item.set_attribute("n", "{item.attribute("n")!}0")
+            item.set_attribute("seen", "yes")
+        fi
+    od
+
+    root.add(Element("end"))
+    (root.elements() |> first())!.add_after(Element("next"))
+
+    assert root.elements() |> map(e => e.name) |> join(" ") =~ "item next item end"
+    assert root.elements("item") |> map(e => e.attribute("n")!) |> join(" ") =~ "10 30"
+    assert root.element("item")!.remove_attribute("n")
+    assert !root.element("item")!.remove_attribute("n")
+    assert !root.element("item")!.attribute("n")?
+si
+
+@test()
+assigning_text_replaces_everything_in_an_element() is
+    let root = root_of("<a><b/>old</a>")
+    let b = root.element("b")!
+
+    root.text = "new"
+
+    assert $(root) =~ "<a>new</a>"
+    assert !b.parent?
+
+    root.text = ""
+    assert $(root) =~ "<a/>"
+si
+
+@test()
+an_element_is_in_one_place() is
+    let root = root_of("<a><b><c/></b></a>")
+    let c = root.descendants("c") |> first()
+
+    root.add(c!)
+
+    assert $(root) =~ "<a>\n  <b/>\n  <c/>\n</a>"
+    assert c!.parent! == root
+    assert throws(() is c!.add(root) si)
+    assert throws(() is root.add(root) si)
+    assert throws(() is root.add_after(Element("d")) si)
+si
+
+@test()
+a_copy_shares_nothing() is
+    let document = parse("<!--c--><a k='1'><b>text</b></a>")!
+    let copy = document.copy()
+
+    copy.root.set_attribute("k", "2")
+    copy.root.element("b")!.text = "changed"
+
+    assert document.root.attribute("k")! =~ "1"
+    assert document.root.element("b")!.text =~ "text"
+    assert $(copy) =~ "<!--c-->\n<a k=\"2\">\n  <b>changed</b>\n</a>"
+    assert !copy.root.element("b")!.copy().parent?
+si
+
+@test()
+what_couldnt_be_read_back_is_refused() is
+    let a = Element("a")
+
+    assert throws(() is Element("a b") si)
+    assert throws(() is Element("") si)
+    assert throws(() is Element("1a") si)
+    assert throws(() is Element("p:a") si)
+    assert throws(() is a.set_attribute("p:k", "1") si)
+    assert throws(() is a.set_attribute("k", "\u0001") si)
+    assert throws(() is a.add_text("\uD83D") si)
+    assert throws(() is a.add_comment("a--b") si)
+    assert throws(() is a.add_comment("a-") si)
+    assert $(a) =~ "<a/>"
+    assert $(Element("p:a", "urn:p")) =~ "<p:a xmlns:p=\"urn:p\"/>"
+si
+
+@test()
+deep_nesting_works_everywhere() is
+    let depth = 100_000
+    let document = parse("{copies("<a>", depth)}{copies("</a>", depth)}")!
+    let copy = document.copy()
+
+    assert copy.root.descendants().count == depth - 1
+    assert copy.root.text =~ ""
+    assert copy.select("//a[not(a)]")!.count == 1
+    assert parse($(copy))!.root.descendants().count == depth - 1
+si

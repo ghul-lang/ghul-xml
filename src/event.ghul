@@ -1,0 +1,38 @@
+namespace Xml is
+    use default
+
+    /// An element's or an attribute's name.
+    /// - written: the name as it stands in the document, prefix included
+    /// - prefix: the part before the colon, or empty
+    /// - local: the rest of the name
+    /// - space: the namespace it's in, or empty
+    class Name(written: string public, prefix: string public, local: string public, space: string public) is
+        to_string() -> string => written
+    si
+
+    /// An element's attribute. A namespace declaration is one too.
+    class Attribute(name: Name public, value: string public);
+
+    /// What a reader comes to next in a document.
+    union Event is
+        /// The start of an element.
+        START(name: Name, attributes: Attribute[])
+
+        /// The end of an element. One with no content has both events.
+        END(name: Name)
+
+        /// All the text up to the next markup, with CDATA sections and
+        /// entities already replaced by what they hold.
+        TEXT(text: string)
+
+        /// A comment, without its delimiters.
+        COMMENT(text: string)
+
+        /// A processing instruction, such as `<?target data?>`.
+        INSTRUCTION(target: string, data: string)
+
+        /// A reference to an entity whose text the reader doesn't have: one
+        /// held in another file, or one that such a file might declare.
+        SKIPPED(entity: string)
+    si
+si

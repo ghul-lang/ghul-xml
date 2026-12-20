@@ -1,0 +1,36 @@
+use default
+use Ghul.Result
+use Xml
+
+failure[T](result: Result[T, Error]) -> Error is
+    if let failed: Result.ERROR[T, Error] = result then
+        return failed.error
+    fi
+
+    throw Ghul.Exception("expected an error")
+si
+
+syntax_error(text: string) -> Error.SYNTAX is
+    if let error: Error.SYNTAX = failure(parse(text)) then
+        return error
+    fi
+
+    throw Ghul.Exception("expected a syntax error")
+si
+
+root_of(text: string) -> Element => parse(text)!.root
+
+throws(action: () -> void) -> bool is
+    try
+        action()
+        return false
+    catch e: Ghul.Exception
+        return true
+    yrt
+si
+
+stream_of(bytes: ubyte[]) -> IO.Stream => IO.MemoryStream(bytes |> ARRAY())
+
+utf8(text: string) -> ubyte[] => Text.Encoding.utf8.get_bytes(text)
+
+copies(text: string, count: int) -> string => repeat(text, count) |> string()

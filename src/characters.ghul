@@ -1,0 +1,41 @@
+namespace Xml is
+    use default
+
+    // The character classes of XML 1.0, fifth edition, over UTF-16 units. A
+    // name character past U+FFFF is a pair of units, which the text's own
+    // check has already found to be whole, so each half is enough to judge.
+    class _CHARACTERS is
+        is_space(c: int) -> bool static pure =>
+            c == 0x20 \/ c == 0x0A \/ c == 0x09 \/ c == 0x0D
+
+        is_name_start(c: int) -> bool static pure =>
+            if c < 0x80 then
+                (c >= 0x61 /\ c <= 0x7A) \/ (c >= 0x41 /\ c <= 0x5A) \/ c == 0x5F \/ c == 0x3A
+            else
+                (c >= 0xC0 /\ c <= 0x2FF /\ c != 0xD7 /\ c != 0xF7) \/
+                (c >= 0x370 /\ c <= 0x1FFF /\ c != 0x37E) \/
+                c == 0x200C \/ c == 0x200D \/
+                (c >= 0x2070 /\ c <= 0x218F) \/
+                (c >= 0x2C00 /\ c <= 0x2FEF) \/
+                (c >= 0x3001 /\ c <= 0xDB7F) \/
+                (c >= 0xF900 /\ c <= 0xFDCF) \/
+                (c >= 0xFDF0 /\ c <= 0xFFFD)
+            fi
+
+        is_name(c: int) -> bool static pure =>
+            is_name_start(c) \/
+            (c >= 0x30 /\ c <= 0x39) \/ c == 0x2D \/ c == 0x2E \/ c == 0xB7 \/
+            (c >= 0x300 /\ c <= 0x36F) \/ c == 0x203F \/ c == 0x2040 \/
+            (c >= 0xDC00 /\ c <= 0xDFFF)
+
+        is_public_id(c: int) -> bool static pure =>
+            c == 0x20 \/ c == 0x0A \/ c == 0x0D \/
+            (c >= 0x61 /\ c <= 0x7A) \/ (c >= 0x41 /\ c <= 0x5A) \/ (c >= 0x30 /\ c <= 0x39) \/
+            (c > 0 /\ c < 0x80 /\ "-'()+,./:=?;!*#@$_%".index_of(char(c)) >= 0)
+
+        // Any character a document may hold, by code point.
+        is_allowed(c: int) -> bool static pure =>
+            (c >= 0x20 /\ c <= 0xD7FF) \/ c == 0x09 \/ c == 0x0A \/ c == 0x0D \/
+            (c >= 0xE000 /\ c <= 0xFFFD) \/ (c >= 0x10000 /\ c <= 0x10FFFF)
+    si
+si

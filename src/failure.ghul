@@ -1,0 +1,33 @@
+namespace Xml is
+    /// Thrown when the text isn't well-formed XML, or goes past a limit.
+    class ParseException: Ghul.Exception is
+        /// What is wrong, without the position.
+        reason: string
+
+        /// Where it is, counted from 1.
+        line: int
+        column: int
+
+        init(reason: string, line: int, column: int) is
+            super.init("{reason}, line {line} column {column}")
+            self.reason = reason
+            self.line = line
+            self.column = column
+        si
+    si
+
+    // Thrown where the stream fails, so that nothing else is taken for it.
+    class _Broken: Ghul.Exception is
+        cause: Ghul.Exception
+
+        init(cause: Ghul.Exception) is
+            super.init(cause.message)
+            self.cause = cause
+        si
+    si
+
+    // What a source of text throws: the reader adds the position.
+    class _Unreadable(reason: string): Ghul.Exception is
+        super(reason)
+    si
+si

@@ -1,0 +1,612 @@
+namespace Xml is
+    use default
+    use Ghul.Result
+
+    // Something a path can find. The document itself is the element that has
+    // no name, and that holds only the root.
+    union _Item is
+        DOCUMENT
+        ELEMENT(element: Element)
+        ATTRIBUTE(owner: Element, attribute: Attribute)
+        TEXT(owner: Element, index: int, text: string)
+        COMMENT(owner: Element, index: int, text: string)
+    si
+
+    union _Value is
+        ITEMS(items: LIST[_Item])
+        NUMBER(value: double)
+        TEXT(value: string)
+        TRUTH(value: bool)
+    si
+
+    // Where an expression is used: on which item, and which of how many.
+    struct _PLACE(item: _Item public, position: int public, last: int public);
+
+    // Finds what a path names, in one tree.
+    class _SELECTION(path: string, start: Element, is_document: bool) is
+        _top: Element
+        _order: MAP[Element, int]
+
+        init(..) is
+            let top mut = start
+
+            while let holder = top.parent do
+                top = holder
+            od
+
+            _top = top
+            _order = MAP[Element, int]()
+        si
+
+        run(path: string, start: Element, is_document: bool) -> Result[Element[], Error] static =>
+            _SELECTION(path, start, is_document)._run()
+
+        _run() -> Result[Element[], Error] is
+            try
+                let place = _PLACE(if is_document then _Item.DOCUMENT else _Item.ELEMENT(start) fi, 1, 1)
+                let result = LIST[Element]()
+
+                let expression = _PATH_PARSER(path).parse()
+
+                _check_result(expression)
+
+                for item in _items(_value(expression, place)) do
+                    if let element: _Item.ELEMENT = item then
+                        result.add(element.element)
+                    else
+                        throw _bad("it finds something other than elements")
+                    fi
+                od
+
+                return Result.OK(result)
+            catch e: _BadPath
+                return Result.ERROR(Error.BAD_PATH(e.message))
+            yrt
+        si
+
+        // Refuses a path that can't find an element, whatever is in the
+        // document.
+        _check_result(expression: _Path) is
+            if let steps: _Path.STEPS = expression /\ steps.steps.count > 0 then
+                let last = steps.steps[steps.steps.count - 1]
+
+                if last.axis == _Axis.ATTRIBUTE \/ last.test =~ "text()" \/ last.test =~ "comment()" then
+                    throw _bad("it finds something other than elements")
+                fi
+            fi
+        si
+
+        _bad(reason: string) -> Ghul.Exception => _BadPath("{reason} in '{path}'")
+
+        _items(value: _Value) -> LIST[_Item] =>
+            if let items: _Value.ITEMS = value then
+                items.items
+            else
+                throw _bad("a path is needed, not a value,")
+            fi
+
+        _value(expression: _Path, place: _PLACE) -> _Value =>
+            case expression
+            when number: _Path.NUMBER then _Value.NUMBER(number.value)
+            when text: _Path.TEXT then _Value.TEXT(text.value)
+            when negate: _Path.NEGATE then _Value.NUMBER(-_number(_value(negate.operand, place)))
+            when call: _Path.CALL then _call(call.name, call.arguments, place)
+            when binary: _Path.BINARY then _binary(binary, place)
+            when steps: _Path.STEPS then _Value.ITEMS(_steps(steps, place))
+            esac
+    si
+
+    // Paths.
+    partial _SELECTION is
+        _steps(steps: _Path.STEPS, place: _PLACE) -> LIST[_Item] is
+            let found: LIST[_Item] mut
+
+            if let from_start = steps.start then
+                found = _items(_value(from_start, place))
+
+                for condition in steps.filters do
+                    found = _filter(found, condition)
+                od
+            else
+                found = LIST[_Item]()
+                found.add(if steps.is_absolute then _Item.DOCUMENT else place.item fi)
+            fi
+
+            for step in steps.steps do
+                let next = LIST[_Item]()
+
+                for item in found do
+                    let here mut = _along(step.axis, step.test, item)
+
+                    for condition in step.filters do
+                        here = _filter(here, condition)
+                    od
+
+                    if step.axis == _Axis.ANCESTOR \/ step.axis == _Axis.ANCESTOR_OR_SELF \/ step.axis == _Axis.PRECEDING_SIBLING then
+                        here.reverse()
+                    fi
+
+                    next.add_range(here)
+                od
+
+                // From one item, what a step finds is in order already.
+                found = if found.count > 1 /\ next.count > 1 then _in_order(next) else next fi
+            od
+
+            return found
+        si
+
+        // Nearest first, so that a position in a filter counts outwards.
+        _along(axis: _Axis, test: string, item: _Item) -> LIST[_Item] is
+            let result = LIST[_Item]()
+
+            case axis
+            when _Axis.SELF then
+                _keep(result, item, test)
+            when _Axis.PARENT then
+                if let above = _above(item) then
+                    _keep(result, above, test)
+                fi
+            when _Axis.ANCESTOR, _Axis.ANCESTOR_OR_SELF then
+                let next: _Item? mut = if axis == _Axis.ANCESTOR then _above(item) else item fi
+
+                while let above = next do
+                    _keep(result, above, test)
+                    next = _above(above)
+                od
+            when _Axis.CHILD then
+                for child in _children(item) do
+                    _keep(result, child, test)
+                od
+            when _Axis.DESCENDANT, _Axis.DESCENDANT_OR_SELF then
+                let waiting = STACK[_Item]()
+
+                if axis == _Axis.DESCENDANT then
+                    _push_children(waiting, item)
+                else
+                    waiting.push(item)
+                fi
+
+                while waiting.count > 0 do
+                    let next = waiting.pop()
+                    _keep(result, next, test)
+                    _push_children(waiting, next)
+                od
+            when _Axis.ATTRIBUTE then
+                if let element: _Item.ELEMENT = item then
+                    for attribute in element.element.attributes do
+                        if
+                            attribute.name.space !~ Reader._XMLNS_SPACE /\
+                            (test =~ "*" \/ test =~ "node()" \/ test =~ attribute.name.written)
+                        then
+                            result.add(_Item.ATTRIBUTE(element.element, attribute))
+                        fi
+                    od
+                fi
+            when _Axis.FOLLOWING_SIBLING, _Axis.PRECEDING_SIBLING then
+                if let (holder, at) = _position(item) then
+                    let siblings = _children(_Item.ELEMENT(holder))
+
+                    if axis == _Axis.FOLLOWING_SIBLING then
+                        for i in (at + 1)..siblings.count do
+                            _keep(result, siblings[i], test)
+                        od
+                    else
+                        for i in 1::at do
+                            _keep(result, siblings[at - i], test)
+                        od
+                    fi
+                fi
+            esac
+
+            return result
+        si
+
+        _keep(result: LIST[_Item], item: _Item, test: string) is
+            let is_kept =
+                case item
+                when document: _Item.DOCUMENT then test =~ "node()"
+                when element: _Item.ELEMENT then test =~ "*" \/ test =~ "node()" \/ test =~ element.element.name
+                when text: _Item.TEXT then test =~ "text()" \/ test =~ "node()"
+                when comment: _Item.COMMENT then test =~ "comment()" \/ test =~ "node()"
+                when attribute: _Item.ATTRIBUTE then test =~ "node()"
+                esac
+
+            if is_kept then
+                result.add(item)
+            fi
+        si
+
+        _above(item: _Item) -> _Item? =>
+            case item
+            when document: _Item.DOCUMENT then null
+            when element: _Item.ELEMENT then
+                if let holder = element.element.parent then
+                    _Item.ELEMENT(holder)
+                else
+                    _Item.DOCUMENT
+                fi
+            when text: _Item.TEXT then _Item.ELEMENT(text.owner)
+            when comment: _Item.COMMENT then _Item.ELEMENT(comment.owner)
+            when attribute: _Item.ATTRIBUTE then _Item.ELEMENT(attribute.owner)
+            esac
+
+        _children(item: _Item) -> LIST[_Item] is
+            let result = LIST[_Item]()
+
+            if isa _Item.DOCUMENT(item) then
+                result.add(_Item.ELEMENT(_top))
+            elif let holder: _Item.ELEMENT = item then
+                let nodes = holder.element.nodes
+
+                for i in 0..nodes.count do
+                    case nodes[i]
+                    when child: Node.ELEMENT then
+                        result.add(_Item.ELEMENT(child.element))
+                    when text: Node.TEXT then
+                        result.add(_Item.TEXT(holder.element, i, text.text))
+                    when comment: Node.COMMENT then
+                        result.add(_Item.COMMENT(holder.element, i, comment.text))
+                    when instruction: Node.INSTRUCTION then
+                        result.add(_Item.COMMENT(holder.element, i, instruction.data))
+                    esac
+                od
+            fi
+
+            return result
+        si
+
+        // The element that holds an item, and where in it the item is.
+        _position(item: _Item) -> (holder: Element, at: int)? =>
+            case item
+            when element: _Item.ELEMENT then
+                if let holder = element.element.parent then (holder, _index_of(holder, element.element)) else null fi
+            when text: _Item.TEXT then (text.owner, text.index)
+            when comment: _Item.COMMENT then (comment.owner, comment.index)
+            else null
+            esac
+
+        _index_of(holder: Element, element: Element) -> int static is
+            for i in 0..holder.nodes.count do
+                if let child: Node.ELEMENT = holder.nodes[i] /\ child.element == element then
+                    return i
+                fi
+            od
+
+            return -1
+        si
+
+        _push_children(waiting: STACK[_Item], item: _Item) is
+            let children = _children(item)
+
+            for i in 1::children.count do
+                waiting.push(children[children.count - i])
+            od
+        si
+
+        _filter(items: LIST[_Item], condition: _Path) -> LIST[_Item] is
+            let result = LIST[_Item]()
+
+            for i in 0..items.count do
+                let value = _value(condition, _PLACE(items[i], i + 1, items.count))
+
+                let is_kept =
+                    if let number: _Value.NUMBER = value then
+                        number.value == double(i + 1)
+                    else
+                        _truth(value)
+                    fi
+
+                if is_kept then
+                    result.add(items[i])
+                fi
+            od
+
+            return result
+        si
+
+        // In document order, with each item once.
+        _in_order(items: LIST[_Item]) -> LIST[_Item] is
+            if _order.count == 0 then
+                _order[_top] = 0
+
+                for element in _top.descendants() do
+                    _order[element] = _order.count
+                od
+            fi
+
+            let keyed =
+                0..items.count |> map(i => (key = _key(items[i]), at = i)) |> LIST()
+
+            keyed.sort(_by_key)
+
+            let result = LIST[_Item]()
+
+            for i in 0..keyed.count do
+                if i == 0 \/ _compare(keyed[i - 1].key, keyed[i].key) != 0 then
+                    result.add(items[keyed[i].at])
+                fi
+            od
+
+            return result
+        si
+
+        // An element, or the nearest one before what isn't, and then a place
+        // in that element.
+        _key(item: _Item) -> (int, int, int) =>
+            case item
+            when document: _Item.DOCUMENT then (-1, 0, 0)
+            when element: _Item.ELEMENT then (_order[element.element], 0, 0)
+            when attribute: _Item.ATTRIBUTE then
+                (_order[attribute.owner], 1, _attribute_index(attribute.owner, attribute.attribute))
+            when text: _Item.TEXT then _node_key(text.owner, text.index)
+            when comment: _Item.COMMENT then _node_key(comment.owner, comment.index)
+            esac
+
+        _attribute_index(owner: Element, attribute: Attribute) -> int is
+            for i in 0..owner.attributes.count do
+                if owner.attributes[i] == attribute then
+                    return i
+                fi
+            od
+
+            return -1
+        si
+
+        // After the last element inside the element before it, if there is
+        // one: text has no place of its own in the order.
+        _node_key(owner: Element, index: int) -> (int, int, int) is
+            for i in 1::index do
+                if let child: Node.ELEMENT = owner.nodes[index - i] then
+                    let last mut = child.element
+
+                    do
+                        let inner = last.elements()
+
+                        if inner.count == 0 then
+                            break
+                        fi
+
+                        last = inner[inner.count - 1]
+                    od
+
+                    return (_order[last], 3 + _distance(owner), index)
+                fi
+            od
+
+            return (_order[owner], 2, index)
+        si
+
+        // Less for an owner that is nested more deeply, whose text comes
+        // before that of the owners around it.
+        _distance(owner: Element) -> int is
+            let depth mut = 0
+            let next mut = owner.parent
+
+            while let holder = next do
+                depth = depth + 1
+                next = holder.parent
+            od
+
+            return 1_000_000_000 - depth
+        si
+    si
+
+    _compare(a: (int, int, int), b: (int, int, int)) -> int is
+        let (a0, a1, a2) = a, (b0, b1, b2) = b
+
+        return if a0 != b0 then a0 <> b0 elif a1 != b1 then a1 <> b1 else a2 <> b2 fi
+    si
+
+    _by_key(a: (key: (int, int, int), at: int), b: (key: (int, int, int), at: int)) -> int =>
+        _compare(a.key, b.key)
+
+    // Values, and what operators and functions make of them.
+    partial _SELECTION is
+        _text_of(item: _Item) -> string =>
+            case item
+            when document: _Item.DOCUMENT then _top.text
+            when element: _Item.ELEMENT then element.element.text
+            when attribute: _Item.ATTRIBUTE then attribute.attribute.value
+            when text: _Item.TEXT then text.text
+            when comment: _Item.COMMENT then comment.text
+            esac
+
+        _text(value: _Value) -> string =>
+            case value
+            when items: _Value.ITEMS then if items.items.count > 0 then _text_of(items.items[0]) else "" fi
+            when number: _Value.NUMBER then _number_text(number.value)
+            when text: _Value.TEXT then text.value
+            when truth: _Value.TRUTH then if truth.value then "true" else "false" fi
+            esac
+
+        _number_text(value: double) -> string static =>
+            if value == floor(value) /\ abs(value) < 1.0e15 then "{long(value)}" else "{value}" fi
+
+        _number(value: _Value) -> double =>
+            case value
+            when number: _Value.NUMBER then number.value
+            when truth: _Value.TRUTH then if truth.value then 1.0 else 0.0 fi
+            else _parse_number(_text(value))
+            esac
+
+        _parse_number(text: string) -> double static is
+            let trimmed = text.trim()
+            let digits = if trimmed.starts_with("-") then trimmed.substring(1) else trimmed fi
+
+            return
+                if
+                    digits.length == 0 \/ digits =~ "." \/
+                    !(digits |> all(c => (c >= '0' /\ c <= '9') \/ c == '.')) \/
+                    digits |> count(c => c == '.') > 1
+                then
+                    0.0 / 0.0
+                else
+                    double.parse(trimmed)
+                fi
+        si
+
+        _truth(value: _Value) -> bool =>
+            case value
+            when items: _Value.ITEMS then items.items.count > 0
+            when number: _Value.NUMBER then number.value < 0.0 \/ number.value > 0.0
+            when text: _Value.TEXT then text.value.length > 0
+            when truth: _Value.TRUTH then truth.value
+            esac
+
+        _binary(binary: _Path.BINARY, place: _PLACE) -> _Value is
+            let left = _value(binary.left, place)
+
+            // These two don't always need the other side.
+            if binary.operation =~ "and" then
+                return _Value.TRUTH(_truth(left) /\ _truth(_value(binary.right, place)))
+            elif binary.operation =~ "or" then
+                return _Value.TRUTH(_truth(left) \/ _truth(_value(binary.right, place)))
+            fi
+
+            let right = _value(binary.right, place)
+
+            return
+                case binary.operation
+                when "|" then
+                    let both = LIST[_Item](_items(left)) in
+                    (both.add_range(_items(right)); _Value.ITEMS(_in_order(both)))
+                when "+" then _Value.NUMBER(_number(left) + _number(right))
+                when "-" then _Value.NUMBER(_number(left) - _number(right))
+                when "*" then _Value.NUMBER(_number(left) * _number(right))
+                when "div" then _Value.NUMBER(_number(left) / _number(right))
+                when "mod" then _Value.NUMBER(_remainder(_number(left), _number(right)))
+                else _Value.TRUTH(_compares(binary.operation, left, right))
+                esac
+        si
+
+        _remainder(a: double, b: double) -> double static =>
+            let whole = a / b in
+            a - b * (if whole < 0.0 then ceiling(whole) else floor(whole) fi)
+
+        // A comparison with what a path finds holds if it does for any one
+        // of the things found.
+        _compares(operation: string, left: _Value, right: _Value) -> bool is
+            if let items: _Value.ITEMS = left /\ !isa _Value.TRUTH(right) then
+                return items.items |> any(item => _compares(operation, _Value.TEXT(_text_of(item)), right))
+            elif let items: _Value.ITEMS = right /\ !isa _Value.TRUTH(left) then
+                return items.items |> any(item => _compares(operation, left, _Value.TEXT(_text_of(item))))
+            fi
+
+            if operation =~ "=" \/ operation =~ "!=" then
+                let is_equal =
+                    if isa _Value.TRUTH(left) \/ isa _Value.TRUTH(right) then
+                        _truth(left) == _truth(right)
+                    elif isa _Value.NUMBER(left) \/ isa _Value.NUMBER(right) then
+                        _number(left) == _number(right)
+                    else
+                        _text(left) =~ _text(right)
+                    fi
+
+                return is_equal == (operation =~ "=")
+            fi
+
+            let a = _number(left), b = _number(right)
+
+            return
+                case operation
+                when "<" then a < b
+                when "<=" then a <= b
+                when ">" then a > b
+                else a >= b
+                esac
+        si
+
+        _call(name: string, arguments: LIST[_Path], place: _PLACE) -> _Value is
+            let values = arguments |> map(argument => _value(argument, place)) |> LIST()
+
+            // What a function that may go without its argument works on.
+            let here = if values.count > 0 then values[0] else _Value.ITEMS([place.item] |> LIST()) fi
+
+            return
+                case name
+                when "last" then _Value.NUMBER(double(place.last))
+                when "position" then _Value.NUMBER(double(place.position))
+                when "true" then _Value.TRUTH(true)
+                when "false" then _Value.TRUTH(false)
+                when "count" then _Value.NUMBER(double(_items(here).count))
+                when "sum" then _Value.NUMBER(_items(here) |> map(item => _parse_number(_text_of(item))) |> sum())
+                when "not" then _Value.TRUTH(!_truth(here))
+                when "boolean" then _Value.TRUTH(_truth(here))
+                when "number" then _Value.NUMBER(_number(here))
+                when "floor" then _Value.NUMBER(floor(_number(here)))
+                when "ceiling" then _Value.NUMBER(ceiling(_number(here)))
+                when "round" then _Value.NUMBER(floor(_number(here) + 0.5))
+                when "string" then _Value.TEXT(_text(here))
+                when "string-length" then _Value.NUMBER(double(_text(here).length))
+                when "normalize-space" then
+                    _Value.TEXT(_text(here).split([' ', '\t', '\n', '\r']) |> filter(word => word.length > 0) |> join(" "))
+                when "name" then _Value.TEXT(_name_of(here, n => n.written))
+                when "local-name" then _Value.TEXT(_name_of(here, n => n.local))
+                when "namespace-uri" then _Value.TEXT(_name_of(here, n => n.space))
+                when "contains" then _Value.TRUTH(_text(values[0]).index_of(_text(values[1])) >= 0)
+                when "starts-with" then _Value.TRUTH(_text(values[0]).starts_with(_text(values[1])))
+                when "concat" then _Value.TEXT(values |> map(value => _text(value)) |> string())
+                when "substring-before" then
+                    let text = _text(values[0]), at = text.index_of(_text(values[1])) in
+                    _Value.TEXT(if at < 0 then "" else text.substring(0, at) fi)
+                when "substring-after" then
+                    let text = _text(values[0]), part = _text(values[1]), at = text.index_of(part) in
+                    _Value.TEXT(if at < 0 then "" else text.substring(at + part.length) fi)
+                when "substring" then _Value.TEXT(_substring(values))
+                when "translate" then _Value.TEXT(_translate(_text(values[0]), _text(values[1]), _text(values[2])))
+                else throw _bad("function '{name}' isn't supported")
+                esac
+        si
+
+        _name_of(value: _Value, part: (Name) -> string) -> string is
+            let items = _items(value)
+
+            if items.count == 0 then
+                return ""
+            fi
+
+            return
+                case items[0]
+                when element: _Item.ELEMENT then part(element.element.full_name)
+                when attribute: _Item.ATTRIBUTE then part(attribute.attribute.name)
+                else ""
+                esac
+        si
+
+        // Positions count from 1, and are rounded.
+        _substring(values: LIST[_Value]) -> string is
+            let text = _text(values[0])
+            let from_position = floor(_number(values[1]) + 0.5)
+
+            let to =
+                if values.count > 2 then
+                    from_position + floor(_number(values[2]) + 0.5)
+                else
+                    1.0 / 0.0
+                fi
+
+            return
+                0..text.length
+                    |> filter(i => double(i + 1) >= from_position /\ double(i + 1) < to)
+                    |> map(i => text[i])
+                    |> string()
+        si
+
+        _translate(text: string, these: string, those: string) -> string is
+            let result = Text.StringBuilder()
+
+            for i in 0..text.length do
+                let at = these.index_of(text[i])
+
+                if at < 0 then
+                    result.append(text[i])
+                elif at < those.length then
+                    result.append(those[at])
+                fi
+            od
+
+            return result.to_string()
+        si
+    si
+si

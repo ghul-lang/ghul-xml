@@ -1,0 +1,395 @@
+namespace Xml is
+    use default
+
+    // Where a document's text comes from, a piece at a time.
+    trait _Source is
+        // The next piece, never empty, or null at the end. Line ends are
+        // already single line feeds, and every character is allowed.
+        next_piece() -> string?
+
+        // Judges the encoding that the document's declaration names.
+        check_encoding(name: string)
+    si
+
+    // Turns each line end into a line feed, and stops at a character XML
+    // doesn't allow. What comes before a bad character is still handed on,
+    // so that the failure is reported where the reader reaches it.
+    class _CLEANER is
+        _after_return: bool
+        _high: int
+        _failure: string?
+
+        init() is si
+
+        failure: string? => _failure
+
+        clean(raw: string, is_last: bool) -> string is
+            if _high == 0 /\ !_after_return /\ _is_clean(raw) then
+                return raw
+            fi
+
+            let result = Text.StringBuilder(raw.length)
+
+            for i in 0..raw.length do
+                let c = int(raw[i])
+
+                if _high != 0 then
+                    if c < 0xDC00 \/ c > 0xDFFF then
+                        return _fail(result, _high)
+                    fi
+
+                    let point = 0x10000 + (_high - 0xD800) * 0x400 + (c - 0xDC00)
+
+                    result.append(char(_high)).append(char(c))
+                    _high = 0
+                    assert point <= 0x10FFFF
+                elif c == 0x0D then
+                    result.append(char(0x0A))
+                elif c == 0x0A /\ _after_return then
+                    // the line feed of a pair: its return was the line end
+                elif c >= 0xD800 /\ c <= 0xDBFF then
+                    _high = c
+                elif _CHARACTERS.is_allowed(c) then
+                    result.append(char(c))
+                else
+                    return _fail(result, c)
+                fi
+
+                _after_return = c == 0x0D
+            od
+
+            if is_last /\ _high != 0 then
+                return _fail(result, _high)
+            fi
+
+            return result.to_string()
+        si
+
+        _fail(result: Text.StringBuilder, c: int) -> string is
+            _failure = "character U+{c:X4} isn't allowed"
+            return result.to_string()
+        si
+
+        _is_clean(raw: string) -> bool is
+            for i in 0..raw.length do
+                let c = int(raw[i])
+
+                if (c < 0x20 /\ c != 0x0A /\ c != 0x09) \/ (c >= 0xD800 /\ (c < 0xE000 \/ c > 0xFFFD)) then
+                    return false
+                fi
+            od
+
+            return true
+        si
+    si
+
+    // Text that is already decoded, so a declared encoding says nothing
+    // about it.
+    class _TEXT_SOURCE: _Source is
+        _text: string
+        _is_read: bool
+        _cleaner: _CLEANER
+
+        init(text: string) is
+            _text = text
+            _cleaner = _CLEANER()
+        si
+
+        next_piece() -> string? is
+            if !_is_read then
+                _is_read = true
+
+                let start = if _text.length > 0 /\ int(_text[0]) == 0xFEFF then 1 else 0 fi
+                let piece = _cleaner.clean(_text.substring(start), true)
+
+                if piece.length > 0 then
+                    return piece
+                fi
+            fi
+
+            if let reason = _cleaner.failure then
+                throw _Unreadable(reason)
+            fi
+
+            return null
+        si
+
+        check_encoding(name: string) is si
+    si
+
+    enum _Encoding is
+        UTF_8,
+        UTF_16_LE,
+        UTF_16_BE,
+        LATIN_1,
+        ASCII
+    si
+
+    // Bytes, decoded as the document's first few and its declaration say.
+    class _BYTE_SOURCE is
+        _stream: IO.Stream
+        _buffer: ARRAY[ubyte]
+        _held: int
+        _piece_size: int
+        _encoding: _Encoding
+        _is_started: bool
+        _is_finished: bool
+        _failure: string?
+        _cleaner: _CLEANER
+
+        init(stream: IO.Stream, piece_size: int) is
+            _stream = stream
+            _cleaner = _CLEANER()
+            _piece_size = max(piece_size, 8)
+            _buffer = repeat(0ub, max(piece_size, 256)) |> ARRAY()
+        si
+    si
+
+    impl _Source for _BYTE_SOURCE is
+        next_piece() -> string? is
+            do
+                if let reason = _failure ?? _cleaner.failure then
+                    throw _Unreadable(reason)
+                fi
+
+                if _is_finished then
+                    return null
+                fi
+
+                let piece = _read()
+
+                if piece.length > 0 then
+                    return piece
+                fi
+            od
+        si
+
+        check_encoding(name: string) is
+            let upper = name.to_upper()
+            let is_wide = _encoding == _Encoding.UTF_16_LE \/ _encoding == _Encoding.UTF_16_BE
+
+            let agrees =
+                case upper
+                when "UTF-8" then _encoding == _Encoding.UTF_8
+                when "UTF-16", "ISO-10646-UCS-2" then is_wide
+                when "UTF-16LE" then _encoding == _Encoding.UTF_16_LE
+                when "UTF-16BE" then _encoding == _Encoding.UTF_16_BE
+                when "ISO-8859-1", "LATIN1" then _encoding == _Encoding.LATIN_1
+                when "US-ASCII", "ASCII" then _encoding == _Encoding.ASCII
+                else throw _Unreadable("encoding {name} isn't supported")
+                esac
+
+            if !agrees then
+                throw _Unreadable("the document isn't in {name}, the encoding it declares")
+            fi
+        si
+    si
+
+    partial _BYTE_SOURCE is
+        _read() -> string is
+            // A short read isn't the end, and the first piece has to be long
+            // enough to judge the encoding by.
+            let size = if _is_started then _piece_size else _buffer.count fi
+
+            while _held < size do
+                let count = _receive(size - _held)
+
+                if count == 0 then
+                    _is_finished = true
+                    break
+                fi
+
+                _held = _held + count
+            od
+
+            let start = if _is_started then 0 else _start() fi
+            let result = Text.StringBuilder(_held)
+            let used = _decode(start, result)
+
+            // At most the three bytes of a character that isn't finished.
+            let rest = LIST[ubyte]()
+
+            for i in used.._held do
+                rest.add(_buffer[i])
+            od
+
+            rest.copy_to(_buffer)
+            _held = rest.count
+
+            if _is_finished /\ _held > 0 /\ !_failure? then
+                _failure = "the document ends partway through a character"
+            fi
+
+            return _cleaner.clean(result.to_string(), _is_finished)
+        si
+
+        _receive(count: int) -> int is
+            try
+                return _stream.read(_buffer, _held, count)
+            catch e: Ghul.Exception
+                throw _Broken(e)
+            yrt
+        si
+
+        _byte(index: int) -> int => if index < _held then int(_buffer[index]) else -1 fi
+
+        // Chooses the encoding, and returns how many bytes of mark to pass.
+        _start() -> int is
+            _is_started = true
+
+            let first = _byte(0), second = _byte(1)
+
+            if first == 0xEF /\ second == 0xBB /\ _byte(2) == 0xBF then
+                _encoding = _Encoding.UTF_8
+                return 3
+            elif first == 0xFF /\ second == 0xFE then
+                _encoding = _Encoding.UTF_16_LE
+                return 2
+            elif first == 0xFE /\ second == 0xFF then
+                _encoding = _Encoding.UTF_16_BE
+                return 2
+            elif first == 0x3C /\ second == 0 then
+                _encoding = _Encoding.UTF_16_LE
+            elif first == 0 /\ second == 0x3C then
+                _encoding = _Encoding.UTF_16_BE
+            else
+                _encoding =
+                    case _declared()
+                    when "ISO-8859-1", "LATIN1" then _Encoding.LATIN_1
+                    when "US-ASCII", "ASCII" then _Encoding.ASCII
+                    else _Encoding.UTF_8
+                    esac
+            fi
+
+            return 0
+        si
+
+        // The encoding named in a declaration written in ASCII, in capitals.
+        // Only a first look: the reader parses the declaration itself.
+        _declared() -> string is
+            let text = Text.StringBuilder()
+
+            for i in 0..min(_held, 200) do
+                let c = _byte(i)
+
+                if c == 0x3E then
+                    break
+                fi
+
+                text.append(if c < 0x80 then char(c) else '?' fi)
+            od
+
+            let found = text.to_string()
+            let at = found.index_of("encoding")
+
+            if !found.starts_with("<?xml") \/ at < 0 then
+                return ""
+            fi
+
+            let parts = found.substring(at).replace('\'', '"').split(['"'])
+
+            return if parts.count > 2 then parts[1].to_upper() else "" fi
+        si
+
+        // Decodes from `start`, and returns where it stopped: at a character
+        // that the bytes held don't finish, or at the end.
+        _decode(start: int, result: Text.StringBuilder) -> int =>
+            case _encoding
+            when _Encoding.UTF_16_LE then _decode_wide(start, result, 1, 0)
+            when _Encoding.UTF_16_BE then _decode_wide(start, result, 0, 1)
+            when _Encoding.LATIN_1 then _decode_narrow(start, result, 0x100)
+            when _Encoding.ASCII then _decode_narrow(start, result, 0x80)
+            when _Encoding.UTF_8 then _decode_utf_8(start, result)
+            esac
+
+        _decode_wide(start: int, result: Text.StringBuilder, high: int, low: int) -> int is
+            let i mut = start
+
+            while i + 1 < _held do
+                result.append(char(int(_buffer[i + high]) * 256 + int(_buffer[i + low])))
+                i = i + 2
+            od
+
+            return i
+        si
+
+        _decode_narrow(start: int, result: Text.StringBuilder, limit: int) -> int is
+            for i in start.._held do
+                let c = int(_buffer[i])
+
+                if c >= limit then
+                    _failure = "byte {c:X2} isn't US-ASCII"
+                    return _held
+                fi
+
+                result.append(char(c))
+            od
+
+            return _held
+        si
+
+        _decode_utf_8(start: int, result: Text.StringBuilder) -> int is
+            let i mut = start
+
+            while i < _held do
+                let c = int(_buffer[i])
+
+                if c < 0x80 then
+                    result.append(char(c))
+                    i = i + 1
+                    continue
+                fi
+
+                let count =
+                    if c >= 0xC2 /\ c <= 0xDF then 2
+                    elif c >= 0xE0 /\ c <= 0xEF then 3
+                    elif c >= 0xF0 /\ c <= 0xF4 then 4
+                    else 0
+                    fi
+
+                let point mut = if count == 2 then c - 0xC0 elif count == 3 then c - 0xE0 else c - 0xF0 fi
+                let is_valid mut = count > 0
+
+                for j in 1..count do
+                    let next = _byte(i + j)
+
+                    if next < 0 then
+                        break
+                    fi
+
+                    is_valid = is_valid /\ next >= 0x80 /\ next < 0xC0
+                    point = point * 64 + (next - 0x80)
+                od
+
+                if is_valid /\ i + count > _held then
+                    return i
+                fi
+
+                // A longer form than the character needs, half of a UTF-16
+                // pair, or a number past the last character.
+                if
+                    !is_valid \/
+                    (count == 3 /\ (point < 0x800 \/ (point >= 0xD800 /\ point <= 0xDFFF))) \/
+                    (count == 4 /\ (point < 0x10000 \/ point > 0x10FFFF))
+                then
+                    _failure = "byte {c:X2} doesn't start a UTF-8 character"
+                    return _held
+                fi
+
+                _append_point(result, point)
+                i = i + count
+            od
+
+            return i
+        si
+    si
+
+    _append_point(result: Text.StringBuilder, point: int) is
+        if point < 0x10000 then
+            result.append(char(point))
+        else
+            let rest = point - 0x10000
+            result.append(char(0xD800 + rest / 0x400)).append(char(0xDC00 + rest % 0x400))
+        fi
+    si
+si
