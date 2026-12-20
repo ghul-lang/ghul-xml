@@ -1,0 +1,4 @@
+# what ghul builds
+out/
+# the W3C suite, which check.sh downloads
+conformance/suite/
